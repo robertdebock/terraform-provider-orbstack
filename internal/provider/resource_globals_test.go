@@ -24,10 +24,10 @@ const envGlobals = "TF_ACC_ORBSTACK_GLOBALS"
 
 func globalsPreCheck(t *testing.T) {
 	t.Helper()
-	testAccPreCheck(t)
-	if os.Getenv(envGlobals) != "1" {
-		t.Skipf("set %s=1 to test global settings (changes and restores OrbStack settings, may restart OrbStack)", envGlobals)
+	if os.Getenv(resource.EnvTfAcc) == "" || os.Getenv(envGlobals) != "1" {
+		t.Skipf("set %s=1 and %s=1 to test global settings (changes and restores OrbStack settings, may restart OrbStack)", resource.EnvTfAcc, envGlobals)
 	}
+	testAccPreCheck(t)
 }
 
 func orbConfigT(t *testing.T) map[string]string {
