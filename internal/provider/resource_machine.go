@@ -165,8 +165,8 @@ func (r *MachineResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			},
 			"memory_mib": schema.Int64Attribute{
 				Optional:    true,
-				Description: "Memory limit in MiB. Unset means unlimited. Changed in place.",
-				Validators:  []validator.Int64{int64validator.AtLeast(1)},
+				Description: "Memory limit in MiB, at least 1024 (OrbStack's minimum). Unset means unlimited. Changed in place.",
+				Validators:  []validator.Int64{int64validator.AtLeast(1024)},
 			},
 			"disk_gib": schema.Int64Attribute{
 				Optional:    true,

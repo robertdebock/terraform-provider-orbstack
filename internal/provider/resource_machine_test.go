@@ -437,15 +437,16 @@ resource "orbstack_machine" "test" {
 // Plan-time validation needs no machines.
 func TestAccMachine_validation(t *testing.T) {
 	cases := map[string]struct{ body, err string }{
-		"bad name":         {`name = "bad_name"`, `must start with a letter or digit`},
-		"bad arch":         {`name = "pb-tfacc-x"` + "\n" + `arch = "aarch64"`, `value must be one of`},
-		"bad power state":  {`name = "pb-tfacc-x"` + "\n" + `power_state = "paused"`, `value must be one of`},
-		"cloud-init twice": {`name = "pb-tfacc-x"` + "\n" + `cloud_init = "x"` + "\n" + `cloud_init_file = "/tmp/x"`, `cannot be specified when`},
-		"isolate w/o iso":  {`name = "pb-tfacc-x"` + "\n" + `isolate_network = true`, `isolate_network requires isolated`},
-		"mounts w/o iso":   {`name = "pb-tfacc-x"` + "\n" + `mounts = ["/tmp"]`, `mounts requires isolated`},
-		"agent w/o iso":    {`name = "pb-tfacc-x"` + "\n" + `forward_ssh_agent = false`, `forward_ssh_agent requires isolated`},
-		"zero cpus":        {`name = "pb-tfacc-x"` + "\n" + `cpus = 0`, `must be at least 1`},
-		"bad timeout":      {`name = "pb-tfacc-x"` + "\n" + `timeouts = { create = "soon" }`, `Invalid Attribute Value Time Duration`},
+		"bad name":          {`name = "bad_name"`, `must start with a letter or digit`},
+		"bad arch":          {`name = "pb-tfacc-x"` + "\n" + `arch = "aarch64"`, `value must be one of`},
+		"bad power state":   {`name = "pb-tfacc-x"` + "\n" + `power_state = "paused"`, `value must be one of`},
+		"cloud-init twice":  {`name = "pb-tfacc-x"` + "\n" + `cloud_init = "x"` + "\n" + `cloud_init_file = "/tmp/x"`, `cannot be specified when`},
+		"isolate w/o iso":   {`name = "pb-tfacc-x"` + "\n" + `isolate_network = true`, `isolate_network requires isolated`},
+		"mounts w/o iso":    {`name = "pb-tfacc-x"` + "\n" + `mounts = ["/tmp"]`, `mounts requires isolated`},
+		"agent w/o iso":     {`name = "pb-tfacc-x"` + "\n" + `forward_ssh_agent = false`, `forward_ssh_agent requires isolated`},
+		"zero cpus":         {`name = "pb-tfacc-x"` + "\n" + `cpus = 0`, `must be at least 1`},
+		"too little memory": {`name = "pb-tfacc-x"` + "\n" + `memory_mib = 512`, `must be at least 1024`},
+		"bad timeout":       {`name = "pb-tfacc-x"` + "\n" + `timeouts = { create = "soon" }`, `Invalid Attribute Value Time Duration`},
 	}
 	for desc, c := range cases {
 		t.Run(desc, func(t *testing.T) {
