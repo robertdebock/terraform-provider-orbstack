@@ -3,13 +3,13 @@ package provider
 import (
 	"context"
 	"fmt"
-	"strings"
+	"net/netip"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
@@ -28,7 +28,12 @@ type NetworkConfigModel struct {
 	IPv4Subnet    types.String `tfsdk:"ipv4_subnet"`
 	BridgeEnabled types.Bool   `tfsdk:"bridge_enabled"`
 	ExposeSSHPort types.Bool   `tfsdk:"expose_ssh_port"`
+	Restart       types.Bool   `tfsdk:"restart"`
 	Status        types.String `tfsdk:"status"`
+}
+
+var networkConfigKeys = struct{ subnet, bridge, ssh string }{
+	"network.subnet4", "network_bridge", "ssh.expose_port",
 }
 
 func (r *NetworkConfigResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -37,39 +42,24 @@ func (r *NetworkConfigResource) Metadata(_ context.Context, req resource.Metadat
 
 func (r *NetworkConfigResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Manages OrbStack network configuration.",
+		Description: "Manages OrbStack network settings. Settings that are not configured are left alone and read from OrbStack.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				Computed:    true,
-				Description: "Unique identifier for the network configuration.",
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.UseStateForUnknown(),
-				},
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"ipv4_subnet": schema.StringAttribute{
-				Optional:    true,
-				Description: "IPv4 subnet in CIDR notation (e.g., 192.168.200.0/24).",
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
-				},
+				Optional: true, Computed: true,
+				Description:   "IPv4 subnet of OrbStack's network in CIDR notation (`network.subnet4`), for example `192.168.138.0/23`. Needs a restart.",
+				Validators:    []validator.String{cidrValidator{}},
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
-			"bridge_enabled": schema.BoolAttribute{
-				Optional:    true,
-				Description: "Enable or disable network bridge.",
-				PlanModifiers: []planmodifier.Bool{
-					boolplanmodifier.RequiresReplace(),
-				},
-			},
-			"expose_ssh_port": schema.BoolAttribute{
-				Optional:    true,
-				Description: "Expose SSH port on the host.",
-				PlanModifiers: []planmodifier.Bool{
-					boolplanmodifier.RequiresReplace(),
-				},
-			},
+			"bridge_enabled":  optionalComputedBool("Route the machines' and containers' IPs from macOS (`network_bridge`). Applies without a restart."),
+			"expose_ssh_port": optionalComputedBool("Expose OrbStack's SSH server (port 32222) to the LAN (`ssh.expose_port`). Needs a restart."),
+			"restart":         restartAttribute(),
 			"status": schema.StringAttribute{
 				Computed:    true,
-				Description: "Current status of OrbStack (running/stopped).",
+				Description: "OrbStack status (`running` or `stopped`).",
 			},
 		},
 	}
@@ -93,34 +83,11 @@ func (r *NetworkConfigResource) Create(ctx context.Context, req resource.CreateR
 	if resp.Diagnostics.HasError() {
 		return
 	}
-
 	data.ID = types.StringValue("orbstack-network-config")
-
-	if data.BridgeEnabled.IsNull() || data.BridgeEnabled.IsUnknown() {
-		data.BridgeEnabled = types.BoolValue(true)
+	r.apply(ctx, &data, resp.Diagnostics.AddError)
+	if !resp.Diagnostics.HasError() {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 	}
-	if data.ExposeSSHPort.IsNull() || data.ExposeSSHPort.IsUnknown() {
-		data.ExposeSSHPort = types.BoolValue(true)
-	}
-
-	if err := r.applyConfig(ctx, data); err != nil {
-		resp.Diagnostics.AddError("Failed to apply network configuration", err.Error())
-		return
-	}
-
-	if err := r.handleRestartIfNeeded(ctx); err != nil {
-		resp.Diagnostics.AddError("Failed to restart OrbStack", err.Error())
-		return
-	}
-
-	status, err := r.getOrbStackStatus(ctx)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to get status", err.Error())
-		return
-	}
-	data.Status = types.StringValue(status)
-
-	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
 func (r *NetworkConfigResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -129,17 +96,10 @@ func (r *NetworkConfigResource) Read(ctx context.Context, req resource.ReadReque
 	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	if err := r.readConfig(ctx, &data); err != nil {
+	if err := r.read(ctx, &data); err != nil {
 		resp.Diagnostics.AddError("Failed to read network configuration", err.Error())
 		return
 	}
-	status, err := r.getOrbStackStatus(ctx)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to get status", err.Error())
-		return
-	}
-	data.Status = types.StringValue(status)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -149,92 +109,65 @@ func (r *NetworkConfigResource) Update(ctx context.Context, req resource.UpdateR
 	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	if err := r.applyConfig(ctx, data); err != nil {
-		resp.Diagnostics.AddError("Failed to apply network configuration", err.Error())
-		return
+	r.apply(ctx, &data, resp.Diagnostics.AddError)
+	if !resp.Diagnostics.HasError() {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 	}
-	if err := r.handleRestartIfNeeded(ctx); err != nil {
-		resp.Diagnostics.AddError("Failed to restart OrbStack", err.Error())
-		return
-	}
-	status, err := r.getOrbStackStatus(ctx)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to get status", err.Error())
-		return
-	}
-	data.Status = types.StringValue(status)
-	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-func (r *NetworkConfigResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+// Delete stops managing the settings; OrbStack keeps their current values.
+func (r *NetworkConfigResource) Delete(ctx context.Context, _ resource.DeleteRequest, resp *resource.DeleteResponse) {
 	resp.State.RemoveResource(ctx)
 }
 
-func (r *NetworkConfigResource) applyConfig(ctx context.Context, data NetworkConfigModel) error {
-	if s := strings.TrimSpace(data.IPv4Subnet.ValueString()); s != "" {
-		if _, _, err := runOrb(ctx, r.client.OrbPath, "config", "set", "network.subnet4", s); err != nil {
-			return err
-		}
+func (r *NetworkConfigResource) apply(ctx context.Context, data *NetworkConfigModel, addError func(string, string)) {
+	k := networkConfigKeys
+	want := map[string]string{}
+	wantString(want, k.subnet, data.IPv4Subnet)
+	wantBool(want, k.bridge, data.BridgeEnabled)
+	wantBool(want, k.ssh, data.ExposeSSHPort)
+	_, needsRestart, err := applyOrbConfig(ctx, r.client, want)
+	if err != nil {
+		addError("Failed to apply network configuration", err.Error())
+		return
 	}
-	if _, _, err := runOrb(ctx, r.client.OrbPath, "config", "set", "network_bridge", boolToString(data.BridgeEnabled.ValueBool())); err != nil {
-		return err
+	if err := restartIfNeeded(ctx, r.client, data.Restart, needsRestart); err != nil {
+		addError("Failed to restart OrbStack", err.Error())
+		return
 	}
-	if _, _, err := runOrb(ctx, r.client.OrbPath, "config", "set", "ssh.expose_port", boolToString(data.ExposeSSHPort.ValueBool())); err != nil {
-		return err
+	if err := r.read(ctx, data); err != nil {
+		addError("Failed to read network configuration", err.Error())
 	}
-	return nil
 }
 
-func (r *NetworkConfigResource) readConfig(ctx context.Context, data *NetworkConfigModel) error {
-	out, _, err := runOrb(ctx, r.client.OrbPath, "config", "show")
+func (r *NetworkConfigResource) read(ctx context.Context, data *NetworkConfigModel) error {
+	m, err := readOrbConfig(ctx, r.client)
 	if err != nil {
 		return err
 	}
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "network.subnet4:") {
-			data.IPv4Subnet = types.StringValue(strings.TrimSpace(strings.TrimPrefix(line, "network.subnet4:")))
-		} else if strings.HasPrefix(line, "network_bridge:") {
-			data.BridgeEnabled = types.BoolValue(strings.TrimSpace(strings.TrimPrefix(line, "network_bridge:")) == "true")
-		} else if strings.HasPrefix(line, "ssh.expose_port:") {
-			data.ExposeSSHPort = types.BoolValue(strings.TrimSpace(strings.TrimPrefix(line, "ssh.expose_port:")) == "true")
-		}
-	}
+	k := networkConfigKeys
+	data.IPv4Subnet = readString(m, k.subnet)
+	data.BridgeEnabled = readBool(m, k.bridge)
+	data.ExposeSSHPort = readBool(m, k.ssh)
+	data.Status = types.StringValue(orbStatus(ctx, r.client))
 	return nil
 }
 
-func (r *NetworkConfigResource) handleRestartIfNeeded(ctx context.Context) error {
-	// Same approach as other resources
-	stdout, _, err := runOrb(ctx, r.client.OrbPath, "status")
-	if err != nil {
-		return nil
-	}
-	if strings.TrimSpace(stdout) == "Running" {
-		if _, _, err := runOrb(ctx, r.client.OrbPath, "stop"); err != nil {
-			return err
-		}
-		if _, _, err := runOrb(ctx, r.client.OrbPath, "start"); err != nil {
-			return err
-		}
-	}
-	return nil
+// cidrValidator checks for an IPv4 prefix such as 192.168.138.0/23.
+type cidrValidator struct{}
+
+func (cidrValidator) Description(context.Context) string { return "must be an IPv4 CIDR prefix" }
+func (v cidrValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
 }
 
-func (r *NetworkConfigResource) getOrbStackStatus(ctx context.Context) (string, error) {
-	stdout, _, err := runOrb(ctx, r.client.OrbPath, "status")
-	if err != nil {
-		return "stopped", nil
+func (cidrValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
 	}
-	if strings.TrimSpace(stdout) == "Running" {
-		return "running", nil
+	p, err := netip.ParsePrefix(req.ConfigValue.ValueString())
+	if err != nil || !p.Addr().Is4() {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid IPv4 subnet",
+			fmt.Sprintf("%q is not an IPv4 CIDR prefix such as 192.168.138.0/23", req.ConfigValue.ValueString()))
 	}
-	return "stopped", nil
-}
-
-func boolToString(v bool) string {
-	if v {
-		return "true"
-	}
-	return "false"
 }

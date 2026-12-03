@@ -10,13 +10,17 @@ builds:
     main: ./cmd/terraform-provider-orbstack
     env:
       - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
     goos: [darwin]
     goarch: [arm64, amd64]
     binary: terraform-provider-orbstack_v{{ .Version }}
 
 archives:
   - id: zip
-    builds: [provider]
+    ids: [provider]
     formats: [zip]
     name_template: '{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}'
     wrap_in_directory: false
@@ -24,6 +28,9 @@ archives:
 checksum:
   name_template: '{{ .ProjectName }}_{{ .Version }}_SHA256SUMS'
   algorithm: sha256
+  extra_files:
+    - glob: terraform-registry-manifest.json
+      name_template: '{{ .ProjectName }}_{{ .Version }}_manifest.json'
 
 signs:
   - id: sign-checksums
@@ -45,5 +52,8 @@ signs:
 release:
   draft: false
   prerelease: false
+  extra_files:
+    - glob: terraform-registry-manifest.json
+      name_template: '{{ .ProjectName }}_{{ .Version }}_manifest.json'
 
 

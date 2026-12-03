@@ -3,11 +3,9 @@ package provider
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -18,7 +16,7 @@ var _ resource.ResourceWithConfigure = &MachinesGlobalsResource{}
 
 func NewMachinesGlobalsResource() resource.Resource { return &MachinesGlobalsResource{} }
 
-// MachinesGlobalsResource manages global defaults for all machines.
+// MachinesGlobalsResource manages global settings for all Linux machines.
 type MachinesGlobalsResource struct {
 	client *ClientConfig
 }
@@ -27,7 +25,12 @@ type MachinesGlobalsModel struct {
 	ID               types.String `tfsdk:"id"`
 	ExposePortsToLan types.Bool   `tfsdk:"expose_ports_to_lan"`
 	ForwardPorts     types.Bool   `tfsdk:"forward_ports"`
+	Restart          types.Bool   `tfsdk:"restart"`
 	Status           types.String `tfsdk:"status"`
+}
+
+var machinesGlobalsKeys = struct{ lan, forward string }{
+	"machines.expose_ports_to_lan", "machines.forward_ports",
 }
 
 func (r *MachinesGlobalsResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -36,32 +39,18 @@ func (r *MachinesGlobalsResource) Metadata(_ context.Context, req resource.Metad
 
 func (r *MachinesGlobalsResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Manages global defaults for all machines.",
+		Description: "Manages OrbStack settings shared by all Linux machines. Settings that are not configured are left alone and read from OrbStack.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				Computed:    true,
-				Description: "Unique identifier for the machines globals configuration.",
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.UseStateForUnknown(),
-				},
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
-			"expose_ports_to_lan": schema.BoolAttribute{
-				Optional:    true,
-				Description: "Expose machine ports to LAN by default.",
-				PlanModifiers: []planmodifier.Bool{
-					boolplanmodifier.RequiresReplace(),
-				},
-			},
-			"forward_ports": schema.BoolAttribute{
-				Optional:    true,
-				Description: "Automatically forward ports for machines.",
-				PlanModifiers: []planmodifier.Bool{
-					boolplanmodifier.RequiresReplace(),
-				},
-			},
+			"expose_ports_to_lan": optionalComputedBool("Expose ports that machines listen on to the LAN instead of localhost only (`machines.expose_ports_to_lan`). Needs a restart."),
+			"forward_ports":       optionalComputedBool("Forward ports that machines listen on to localhost on the Mac (`machines.forward_ports`). Needs a restart."),
+			"restart":             restartAttribute(),
 			"status": schema.StringAttribute{
 				Computed:    true,
-				Description: "Current status of OrbStack (running/stopped).",
+				Description: "OrbStack status (`running` or `stopped`).",
 			},
 		},
 	}
@@ -85,32 +74,11 @@ func (r *MachinesGlobalsResource) Create(ctx context.Context, req resource.Creat
 	if resp.Diagnostics.HasError() {
 		return
 	}
-
 	data.ID = types.StringValue("orbstack-machines-globals")
-
-	if data.ExposePortsToLan.IsNull() || data.ExposePortsToLan.IsUnknown() {
-		data.ExposePortsToLan = types.BoolValue(true)
+	r.apply(ctx, &data, resp.Diagnostics.AddError)
+	if !resp.Diagnostics.HasError() {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 	}
-	if data.ForwardPorts.IsNull() || data.ForwardPorts.IsUnknown() {
-		data.ForwardPorts = types.BoolValue(true)
-	}
-
-	if err := r.applyConfig(ctx, data); err != nil {
-		resp.Diagnostics.AddError("Failed to apply machines globals", err.Error())
-		return
-	}
-	if err := r.handleRestartIfNeeded(ctx); err != nil {
-		resp.Diagnostics.AddError("Failed to restart OrbStack", err.Error())
-		return
-	}
-
-	status, err := r.getOrbStackStatus(ctx)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to get status", err.Error())
-		return
-	}
-	data.Status = types.StringValue(status)
-	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
 func (r *MachinesGlobalsResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -119,16 +87,10 @@ func (r *MachinesGlobalsResource) Read(ctx context.Context, req resource.ReadReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.readConfig(ctx, &data); err != nil {
-		resp.Diagnostics.AddError("Failed to read machines globals", err.Error())
+	if err := r.read(ctx, &data); err != nil {
+		resp.Diagnostics.AddError("Failed to read machine settings", err.Error())
 		return
 	}
-	status, err := r.getOrbStackStatus(ctx)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to get status", err.Error())
-		return
-	}
-	data.Status = types.StringValue(status)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -138,76 +100,44 @@ func (r *MachinesGlobalsResource) Update(ctx context.Context, req resource.Updat
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.applyConfig(ctx, data); err != nil {
-		resp.Diagnostics.AddError("Failed to apply machines globals", err.Error())
-		return
+	r.apply(ctx, &data, resp.Diagnostics.AddError)
+	if !resp.Diagnostics.HasError() {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 	}
-	if err := r.handleRestartIfNeeded(ctx); err != nil {
-		resp.Diagnostics.AddError("Failed to restart OrbStack", err.Error())
-		return
-	}
-	status, err := r.getOrbStackStatus(ctx)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to get status", err.Error())
-		return
-	}
-	data.Status = types.StringValue(status)
-	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-func (r *MachinesGlobalsResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+// Delete stops managing the settings; OrbStack keeps their current values.
+func (r *MachinesGlobalsResource) Delete(ctx context.Context, _ resource.DeleteRequest, resp *resource.DeleteResponse) {
 	resp.State.RemoveResource(ctx)
 }
 
-func (r *MachinesGlobalsResource) applyConfig(ctx context.Context, data MachinesGlobalsModel) error {
-	if _, _, err := runOrb(ctx, r.client.OrbPath, "config", "set", "machines.expose_ports_to_lan", boolToString(data.ExposePortsToLan.ValueBool())); err != nil {
-		return err
+func (r *MachinesGlobalsResource) apply(ctx context.Context, data *MachinesGlobalsModel, addError func(string, string)) {
+	k := machinesGlobalsKeys
+	want := map[string]string{}
+	wantBool(want, k.lan, data.ExposePortsToLan)
+	wantBool(want, k.forward, data.ForwardPorts)
+	_, needsRestart, err := applyOrbConfig(ctx, r.client, want)
+	if err != nil {
+		addError("Failed to apply machine settings", err.Error())
+		return
 	}
-	if _, _, err := runOrb(ctx, r.client.OrbPath, "config", "set", "machines.forward_ports", boolToString(data.ForwardPorts.ValueBool())); err != nil {
-		return err
+	if err := restartIfNeeded(ctx, r.client, data.Restart, needsRestart); err != nil {
+		addError("Failed to restart OrbStack", err.Error())
+		return
 	}
-	return nil
+	if err := r.read(ctx, data); err != nil {
+		addError("Failed to read machine settings", err.Error())
+	}
 }
 
-func (r *MachinesGlobalsResource) readConfig(ctx context.Context, data *MachinesGlobalsModel) error {
-	out, _, err := runOrb(ctx, r.client.OrbPath, "config", "show")
+func (r *MachinesGlobalsResource) read(ctx context.Context, data *MachinesGlobalsModel) error {
+	m, err := readOrbConfig(ctx, r.client)
 	if err != nil {
 		return err
 	}
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "machines.expose_ports_to_lan:") {
-			data.ExposePortsToLan = types.BoolValue(strings.TrimSpace(strings.TrimPrefix(line, "machines.expose_ports_to_lan:")) == "true")
-		} else if strings.HasPrefix(line, "machines.forward_ports:") {
-			data.ForwardPorts = types.BoolValue(strings.TrimSpace(strings.TrimPrefix(line, "machines.forward_ports:")) == "true")
-		}
-	}
+	k := machinesGlobalsKeys
+	data.ExposePortsToLan = readBool(m, k.lan)
+	data.ForwardPorts = readBool(m, k.forward)
+	data.Status = types.StringValue(orbStatus(ctx, r.client))
 	return nil
-}
-
-func (r *MachinesGlobalsResource) handleRestartIfNeeded(ctx context.Context) error {
-	stdout, _, err := runOrb(ctx, r.client.OrbPath, "status")
-	if err != nil {
-		return nil
-	}
-	if strings.TrimSpace(stdout) == "Running" {
-		if _, _, err := runOrb(ctx, r.client.OrbPath, "stop"); err != nil {
-			return err
-		}
-		if _, _, err := runOrb(ctx, r.client.OrbPath, "start"); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (r *MachinesGlobalsResource) getOrbStackStatus(ctx context.Context) (string, error) {
-	stdout, _, err := runOrb(ctx, r.client.OrbPath, "status")
-	if err != nil {
-		return "stopped", nil
-	}
-	if strings.TrimSpace(stdout) == "Running" {
-		return "running", nil
-	}
-	return "stopped", nil
 }

@@ -2,7 +2,7 @@ terraform {
   required_providers {
     orbstack = {
       source  = "robertdebock/orbstack"
-      version = ">= 3.1.0"
+      version = ">= 4.0.0"
     }
   }
 }
@@ -15,13 +15,10 @@ resource "orbstack_machine" "example" {
   default_machine = true
 }
 
- 
-
-resource "orbstack_machine" "validate" {
-  name           = "validate-image-vm"
-  arch           = "amd64"
-  image          = "ubuntu:noble"
-  validate_image = false
+resource "orbstack_machine" "amd64" {
+  name  = "ubuntu-amd64-vm"
+  arch  = "amd64"
+  image = "ubuntu:noble"
 }
 
 resource "orbstack_machine" "ubuntu_tagged" {

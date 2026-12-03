@@ -1,53 +1,37 @@
 # Data Source: orbstack_machine
 
-The `orbstack_machine` data source reads information about an existing OrbStack machine.
+Reads an existing OrbStack machine.
 
 ## Example Usage
 
 ```hcl
 data "orbstack_machine" "existing" {
-  name = "my-vm"
+  name = "my-vm" # name or OrbStack machine ID
 }
 
-output "machine_ip" {
-  value = data.orbstack_machine.existing.ip_address
-}
-
-output "machine_status" {
-  value = data.orbstack_machine.existing.status
-}
-
-output "is_default_machine" {
-  value = data.orbstack_machine.existing.default_machine
+output "ssh" {
+  value = "ssh ${data.orbstack_machine.existing.ssh_user}@${data.orbstack_machine.existing.ssh_host}"
 }
 ```
 
 ## Argument Reference
 
-The following arguments are supported:
-
-| Name | Type | Required | Default | Description |
-|------|------|----------|---------|-------------|
-| `name` | `string` | Yes | - | The name of the machine to read |
+| Name | Type | Description |
+|------|------|-------------|
+| `name` | string | Machine name or OrbStack machine ID. Reading a machine that does not exist is an error. |
 
 ## Attributes Reference
 
-The following attributes are exported:
-
-| Name | Type | Description |
-|------|------|-------------|
-| `id` | `string` | The unique identifier of the machine |
-| `name` | `string` | The name of the machine |
-| `image` | `string` | The base image used (may include OS:VERSION format) |
-| `status` | `string` | The current status of the machine |
-| `ip_address` | `string` | The IP address of the machine |
-| `ssh_host` | `string` | SSH host (usually same as ip_address) |
-| `ssh_port` | `number` | SSH port |
-| `created_at` | `string` | Creation time as reported by orb info |
-| `default_machine` | `bool` | Whether this machine is the current default machine |
-
-## Notes
-
-- This data source will fail if the machine does not exist
-- Use this to reference existing machines in your Terraform configuration
-- The machine must be managed by OrbStack to be discoverable
+| Name | Description |
+|------|-------------|
+| `id` | OrbStack machine ID. |
+| `distro`, `version`, `arch` | Image details. |
+| `username` | Default user. |
+| `cpus`, `memory_mib`, `disk_gib` | Resource limits; null when unlimited. |
+| `isolated` | Whether the machine is isolated. |
+| `status` | `running`, `stopped` or `provisioning`. |
+| `ip_address`, `ipv6_address` | Addresses; empty while stopped. |
+| `dns_name` | `<name>.orb.local`. |
+| `ssh_host`, `ssh_user`, `ssh_port`, `ssh_private_key_file`, `ssh_config_file` | See the `orbstack_machine` resource. |
+| `default_machine` | Whether this is OrbStack's default machine. |
+| `created_at` | **Deprecated**, always null. |
