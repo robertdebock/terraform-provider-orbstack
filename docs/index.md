@@ -9,51 +9,53 @@ terraform {
   required_providers {
     orbstack = {
       source  = "robertdebock/orbstack"
-      version = ">= 3.1.0"
+      version = "~> 4.0"
     }
   }
 }
 
 provider "orbstack" {
-  # orb_path = "/usr/local/bin/orb"  # Optional: path to orb CLI
+  # orb_path = "/usr/local/bin/orb"  # Optional: path to the orb CLI
 }
 
-# Create a Linux machine
 resource "orbstack_machine" "vm" {
-  name            = "demo-vm"
-  image           = "ubuntu:noble"  # Use OS:VERSION format for specific versions
-  default_machine = true            # Set as the default machine
+  name  = "demo-vm"
+  image = "ubuntu:noble"
 }
 ```
 
 ## Requirements
 
-- **OrbStack 2.0.0+** installed on macOS
-- **Terraform 1.6+** (recommended)
-- **macOS** (Apple Silicon or Intel)
+- macOS with **OrbStack 2.2.0+** (2.2.4+ recommended)
+- **Terraform 1.6+**
 
 ## Provider Configuration
 
-The provider supports the following configuration options:
-
 | Name | Type | Default | Description |
 |------|------|---------|-------------|
-| `orb_path` | `string` | `"orb"` | Path to the OrbStack CLI executable |
-| `default_user` | `string` | - | Default user for SSH metadata (read-only usage) |
-| `default_ssh_key_path` | `string` | - | Default SSH public key path for metadata/reporting |
-| `create_timeout` | `string` | `"5m"` | Timeout for machine creation (e.g., 5m) |
-| `delete_timeout` | `string` | `"5m"` | Timeout for machine deletion (e.g., 5m) |
+| `orb_path` | `string` | `"orb"` | Path to the OrbStack CLI. |
+| `create_timeout` | `string` | `"20m"` | Default create timeout for machines; a machine's `timeouts.create` overrides it. |
+| `delete_timeout` | `string` | `"5m"` | Default delete timeout for machines; a machine's `timeouts.delete` overrides it. |
+| `default_user` | `string` | - | **Deprecated**, ignored. Use the machine's `username`. |
+| `default_ssh_key_path` | `string` | - | **Deprecated**, ignored. See the machine's `ssh_private_key_file`. |
 
 ## Resources
 
-- [`orbstack_machine`](resources/machine.md) - Create and manage Linux machines
-- [`orbstack_config`](resources/config.md) - Manage OrbStack configuration settings
-- [`orbstack_k8s`](resources/k8s.md) - Enable/disable Kubernetes cluster
+- [`orbstack_machine`](resources/machine.md) - Linux machines
+- [`orbstack_config`](resources/config.md) - Global settings (CPU, memory, Rosetta, ...)
+- [`orbstack_docker_config`](resources/docker_config.md) - Docker engine settings
+- [`orbstack_network_config`](resources/network_config.md) - Network settings
+- [`orbstack_machine_config`](resources/machine_config.md) - Settings shared by all machines
+- [`orbstack_k8s_config`](resources/k8s_config.md) - Enable or disable Kubernetes
+
+The settings resources only manage the arguments you set, and restart
+OrbStack only when a changed setting requires it (see
+[`orbstack_config`](resources/config.md#restarts)).
 
 ## Data Sources
 
-- [`orbstack_machine`](data-sources/machine.md) - Read information about existing machines
-- [`orbstack_k8s_status`](data-sources/k8s_status.md) - Get Kubernetes cluster status
+- [`orbstack_machine`](data-sources/machine.md) - Read an existing machine
+- [`orbstack_k8s_status`](data-sources/k8s_status.md) - Kubernetes status
 
 ## Docker Integration
 
@@ -65,5 +67,4 @@ See the [examples](https://github.com/robertdebock/terraform-provider-orbstack/t
 
 - [Cloud-init](https://github.com/robertdebock/terraform-provider-orbstack/tree/master/examples/cloud-init)
 - [Machine](https://github.com/robertdebock/terraform-provider-orbstack/tree/master/examples/machine)
-- [Validate image](https://github.com/robertdebock/terraform-provider-orbstack/tree/master/examples/validate-image)
 - [Kubernetes config](https://github.com/robertdebock/terraform-provider-orbstack/tree/master/examples/k8s_config)

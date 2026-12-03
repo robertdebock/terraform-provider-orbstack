@@ -2,7 +2,7 @@ terraform {
   required_providers {
     orbstack = {
       source  = "robertdebock/orbstack"
-      version = ">= 3.1.0"
+      version = ">= 4.0.0"
     }
   }
 }

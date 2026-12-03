@@ -2,7 +2,7 @@ terraform {
   required_providers {
     orbstack = {
       source  = "robertdebock/orbstack"
-      version = ">= 2.0.0"
+      version = ">= 4.0.0"
     }
   }
 }
@@ -29,7 +29,7 @@ resource "orbstack_machine" "cloudinit_inline" {
 resource "orbstack_machine" "cloudinit_file" {
   name       = "ci-file"
   image      = "ubuntu"
-  cloud_init = file("${path.module}/../cloud-init-file/cloud-init.yaml")
+  cloud_init = file("${path.module}/cloud-init.yaml")
 }
 
 resource "orbstack_machine" "demo" {

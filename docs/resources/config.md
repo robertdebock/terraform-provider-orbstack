@@ -1,60 +1,45 @@
 # Resource: orbstack_config
 
-The `orbstack_config` resource manages OrbStack configuration settings using the `orb config` command.
+Manages OrbStack's global settings (`orb config`). Only the arguments you set
+are managed; the others are read from OrbStack and left alone. A setting is
+only written when its value differs, so an apply without changes never
+disturbs OrbStack.
 
 ## Example Usage
 
 ```hcl
-# Set memory allocation
-resource "orbstack_config" "memory" {
-  key   = "memory_mib"
-  value = "8192"
-}
-
-# Set CPU allocation
-resource "orbstack_config" "cpus" {
-  key   = "cpus"
-  value = "4"
-}
-
-# Set disk size
-resource "orbstack_config" "disk" {
-  key   = "disk_gb"
-  value = "100"
+resource "orbstack_config" "main" {
+  cpu            = 6
+  memory_mib     = 8192
+  start_at_login = true
 }
 ```
 
 ## Argument Reference
 
-The following arguments are supported:
-
-| Name | Type | Required | Default | Description |
-|------|------|----------|---------|-------------|
-| `key` | `string` | Yes | - | The configuration key to set |
-| `value` | `string` | Yes | - | The value to set for the configuration key |
+| Name | Type | `orb config` key | Restart | Description |
+|------|------|------------------|---------|-------------|
+| `cpu` | number | `cpu` | yes | CPU cores available to OrbStack. |
+| `memory_mib` | number | `memory_mib` | yes | Memory limit in MiB. |
+| `start_at_login` | bool | `app.start_at_login` | no | Start OrbStack at login. |
+| `pause_on_sleep` | bool | `power.pause_in_sleep` | yes | Pause OrbStack while the Mac sleeps. |
+| `rosetta_enabled` | bool | `rosetta` | yes | Use Rosetta to run amd64 code. |
+| `setup_user_admin` | bool | `setup.use_admin` | yes | Use admin privileges for setup. |
+| `restart` | bool | - | - | Restart OrbStack when a changed setting needs it. Default `true`; see below. |
 
 ## Attributes Reference
 
-In addition to all arguments above, the following attributes are exported:
+| Name | Description |
+|------|-------------|
+| `id` | `orbstack-config`. |
+| `status` | OrbStack status, `running` or `stopped`. |
 
-| Name | Type | Description |
-|------|------|-------------|
-| `id` | `string` | The unique identifier (same as key) |
-| `key` | `string` | The configuration key |
-| `value` | `string` | The configuration value |
+## Restarts
 
-## Common Configuration Keys
+Some settings only take effect after OrbStack restarts (`orb config set` says
+so). When such a setting changes and `restart` is `true`, the provider runs
+`orb stop` and `orb start`. **A restart stops all machines and containers**
+and then starts the ones that were running. With `restart = false` the change
+is stored and applies at the next OrbStack start.
 
-| Key | Description | Example Values |
-|-----|-------------|----------------|
-| `memory_mib` | Memory allocation in MiB | `"4096"`, `"8192"` |
-| `cpus` | Number of CPUs | `"2"`, `"4"`, `"8"` |
-| `disk_gb` | Disk size in GB | `"50"`, `"100"`, `"200"` |
-| `network_mode` | Network configuration | `"bridge"`, `"host"` |
-
-## Notes
-
-- Configuration changes take effect immediately
-- Some settings may require OrbStack to be restarted
-- Use `orb config` command to see all available configuration options
-- The resource will recreate if the key or value changes
+Destroying the resource stops managing the settings; their values are kept.

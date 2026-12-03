@@ -2,12 +2,13 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"strings"
+	"os"
+	"path/filepath"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -28,9 +29,14 @@ type DockerConfigModel struct {
 	SetContext       types.Bool   `tfsdk:"set_context"`
 	ExposePortsToLan types.Bool   `tfsdk:"expose_ports_to_lan"`
 	NodeName         types.String `tfsdk:"node_name"`
+	Restart          types.Bool   `tfsdk:"restart"`
 	Status           types.String `tfsdk:"status"`
 	DockerEndpoint   types.String `tfsdk:"docker_endpoint"`
 	ContextActive    types.Bool   `tfsdk:"context_active"`
+}
+
+var dockerConfigKeys = struct{ context, lan, node string }{
+	"docker.set_context", "docker.expose_ports_to_lan", "docker.node_name",
 }
 
 func (r *DockerConfigResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -39,47 +45,27 @@ func (r *DockerConfigResource) Metadata(_ context.Context, req resource.Metadata
 
 func (r *DockerConfigResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Manages Docker engine configuration settings including context management and port exposure.",
+		Description: "Manages OrbStack's Docker engine settings. Settings that are not configured are left alone and read from OrbStack.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				Computed:    true,
-				Description: "Unique identifier for the Docker configuration.",
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.UseStateForUnknown(),
-				},
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
-			"set_context": schema.BoolAttribute{
-				Optional:    true,
-				Description: "Automatically set Docker context to orbstack.",
-				PlanModifiers: []planmodifier.Bool{
-					boolplanmodifier.RequiresReplace(),
-				},
-			},
-			"expose_ports_to_lan": schema.BoolAttribute{
-				Optional:    true,
-				Description: "Expose Docker ports to LAN.",
-				PlanModifiers: []planmodifier.Bool{
-					boolplanmodifier.RequiresReplace(),
-				},
-			},
-			"node_name": schema.StringAttribute{
-				Optional:    true,
-				Description: "Docker node name.",
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
-				},
-			},
+			"set_context":         optionalComputedBool("Switch the Docker CLI context to `orbstack` when OrbStack starts (`docker.set_context`)."),
+			"expose_ports_to_lan": optionalComputedBool("Expose published container ports to the LAN instead of localhost only (`docker.expose_ports_to_lan`). Needs a restart."),
+			"node_name":           optionalComputedString("Docker node name (`docker.node_name`). Needs a restart."),
+			"restart":             restartAttribute(),
 			"status": schema.StringAttribute{
 				Computed:    true,
-				Description: "Current status of Docker engine (running/stopped).",
+				Description: "State of OrbStack's Docker engine (`running` or `stopped`).",
 			},
 			"docker_endpoint": schema.StringAttribute{
 				Computed:    true,
-				Description: "Docker daemon endpoint.",
+				Description: "Docker socket, `unix://~/.orbstack/run/docker.sock` (expanded).",
 			},
 			"context_active": schema.BoolAttribute{
 				Computed:    true,
-				Description: "Whether the orbstack Docker context is currently active.",
+				Description: "Whether `orbstack` is the current Docker CLI context (`currentContext` in `~/.docker/config.json`).",
 			},
 		},
 	}
@@ -89,294 +75,118 @@ func (r *DockerConfigResource) Configure(_ context.Context, req resource.Configu
 	if req.ProviderData == nil {
 		return
 	}
-
 	client, ok := req.ProviderData.(*ClientConfig)
 	if !ok {
-		resp.Diagnostics.AddError(
-			"Unexpected Resource Configure Type",
-			fmt.Sprintf("Expected *ClientConfig, got: %T. Please report this issue to the provider developers.", req.ProviderData),
-		)
+		resp.Diagnostics.AddError("Unexpected Resource Configure Type", fmt.Sprintf("Expected *ClientConfig, got: %T", req.ProviderData))
 		return
 	}
-
 	r.client = client
 }
 
 func (r *DockerConfigResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var data DockerConfigModel
-
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	// Set ID
 	data.ID = types.StringValue("orbstack-docker-config")
-
-	// Set default values for optional fields
-	if data.SetContext.IsNull() || data.SetContext.IsUnknown() {
-		data.SetContext = types.BoolValue(true)
+	r.apply(ctx, &data, resp.Diagnostics.AddError)
+	if !resp.Diagnostics.HasError() {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 	}
-	if data.ExposePortsToLan.IsNull() || data.ExposePortsToLan.IsUnknown() {
-		data.ExposePortsToLan = types.BoolValue(true)
-	}
-	if data.NodeName.IsNull() || data.NodeName.IsUnknown() {
-		data.NodeName = types.StringValue("orbstack")
-	}
-
-	// Apply configuration
-	if err := r.applyConfig(ctx, data); err != nil {
-		resp.Diagnostics.AddError("Failed to apply Docker configuration", err.Error())
-		return
-	}
-
-	// Check if restart is needed and handle it
-	if err := r.handleRestartIfNeeded(ctx); err != nil {
-		resp.Diagnostics.AddError("Failed to restart OrbStack", err.Error())
-		return
-	}
-
-	// Get current status and computed values
-	status, err := r.getDockerStatus(ctx)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to get Docker status", err.Error())
-		return
-	}
-	data.Status = types.StringValue(status)
-
-	// Get Docker endpoint
-	endpoint, err := r.getDockerEndpoint(ctx)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to get Docker endpoint", err.Error())
-		return
-	}
-	data.DockerEndpoint = types.StringValue(endpoint)
-
-	// Check if context is active
-	contextActive, err := r.isContextActive(ctx)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to check Docker context", err.Error())
-		return
-	}
-	data.ContextActive = types.BoolValue(contextActive)
-
-	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
 func (r *DockerConfigResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var data DockerConfigModel
-
 	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	// Read current configuration
-	if err := r.readConfig(ctx, &data); err != nil {
+	if err := r.read(ctx, &data); err != nil {
 		resp.Diagnostics.AddError("Failed to read Docker configuration", err.Error())
 		return
 	}
-
-	// Get current status and computed values
-	status, err := r.getDockerStatus(ctx)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to get Docker status", err.Error())
-		return
-	}
-	data.Status = types.StringValue(status)
-
-	// Get Docker endpoint
-	endpoint, err := r.getDockerEndpoint(ctx)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to get Docker endpoint", err.Error())
-		return
-	}
-	data.DockerEndpoint = types.StringValue(endpoint)
-
-	// Check if context is active
-	contextActive, err := r.isContextActive(ctx)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to check Docker context", err.Error())
-		return
-	}
-	data.ContextActive = types.BoolValue(contextActive)
-
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
 func (r *DockerConfigResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var data DockerConfigModel
-
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	// Apply configuration
-	if err := r.applyConfig(ctx, data); err != nil {
-		resp.Diagnostics.AddError("Failed to apply Docker configuration", err.Error())
-		return
+	r.apply(ctx, &data, resp.Diagnostics.AddError)
+	if !resp.Diagnostics.HasError() {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 	}
-
-	// Check if restart is needed and handle it
-	if err := r.handleRestartIfNeeded(ctx); err != nil {
-		resp.Diagnostics.AddError("Failed to restart OrbStack", err.Error())
-		return
-	}
-
-	// Get current status and computed values
-	status, err := r.getDockerStatus(ctx)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to get Docker status", err.Error())
-		return
-	}
-	data.Status = types.StringValue(status)
-
-	// Get Docker endpoint
-	endpoint, err := r.getDockerEndpoint(ctx)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to get Docker endpoint", err.Error())
-		return
-	}
-	data.DockerEndpoint = types.StringValue(endpoint)
-
-	// Check if context is active
-	contextActive, err := r.isContextActive(ctx)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to check Docker context", err.Error())
-		return
-	}
-	data.ContextActive = types.BoolValue(contextActive)
-
-	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-func (r *DockerConfigResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
-	// For now, we don't reset configuration on delete
-	// This could be enhanced to reset to defaults if needed
+// Delete stops managing the settings; OrbStack keeps their current values.
+func (r *DockerConfigResource) Delete(ctx context.Context, _ resource.DeleteRequest, resp *resource.DeleteResponse) {
 	resp.State.RemoveResource(ctx)
 }
 
-// applyConfig applies all Docker configuration settings
-func (r *DockerConfigResource) applyConfig(ctx context.Context, data DockerConfigModel) error {
-	configs := map[string]string{
-		"docker.set_context":         fmt.Sprintf("%t", data.SetContext.ValueBool()),
-		"docker.expose_ports_to_lan": fmt.Sprintf("%t", data.ExposePortsToLan.ValueBool()),
-		"docker.node_name":           data.NodeName.ValueString(),
+func (r *DockerConfigResource) apply(ctx context.Context, data *DockerConfigModel, addError func(string, string)) {
+	k := dockerConfigKeys
+	want := map[string]string{}
+	wantBool(want, k.context, data.SetContext)
+	wantBool(want, k.lan, data.ExposePortsToLan)
+	wantString(want, k.node, data.NodeName)
+	_, needsRestart, err := applyOrbConfig(ctx, r.client, want)
+	if err != nil {
+		addError("Failed to apply Docker configuration", err.Error())
+		return
 	}
-
-	for key, value := range configs {
-		if _, _, err := runOrb(ctx, r.client.OrbPath, "config", "set", key, value); err != nil {
-			return fmt.Errorf("failed to set %s: %w", key, err)
-		}
+	if err := restartIfNeeded(ctx, r.client, data.Restart, needsRestart); err != nil {
+		addError("Failed to restart OrbStack", err.Error())
+		return
 	}
-
-	return nil
+	if err := r.read(ctx, data); err != nil {
+		addError("Failed to read Docker configuration", err.Error())
+	}
 }
 
-// readConfig reads current Docker configuration from OrbStack
-func (r *DockerConfigResource) readConfig(ctx context.Context, data *DockerConfigModel) error {
-	// Get all config
-	stdout, _, err := runOrb(ctx, r.client.OrbPath, "config", "show")
+func (r *DockerConfigResource) read(ctx context.Context, data *DockerConfigModel) error {
+	m, err := readOrbConfig(ctx, r.client)
 	if err != nil {
 		return err
 	}
+	k := dockerConfigKeys
+	data.SetContext = readBool(m, k.context)
+	data.ExposePortsToLan = readBool(m, k.lan)
+	data.NodeName = readString(m, k.node)
 
-	// Parse the output
-	configs := make(map[string]string)
-	for _, line := range strings.Split(stdout, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) == 2 {
-			configs[parts[0]] = strings.TrimSpace(parts[1])
-		}
+	// The Docker engine is OrbStack's builtin "docker" machine.
+	status := "stopped"
+	if info, err := machineInfo(ctx, r.client, "docker"); err == nil && info.Record.State == "running" {
+		status = "running"
 	}
-
-	// Set values from config
-	if val, ok := configs["docker.set_context"]; ok {
-		data.SetContext = types.BoolValue(val == "true")
-	}
-	if val, ok := configs["docker.expose_ports_to_lan"]; ok {
-		data.ExposePortsToLan = types.BoolValue(val == "true")
-	}
-	if val, ok := configs["docker.node_name"]; ok {
-		data.NodeName = types.StringValue(val)
-	}
-
+	data.Status = types.StringValue(status)
+	data.DockerEndpoint = types.StringValue("unix://" + filepath.Join(orbHome(), "run", "docker.sock"))
+	data.ContextActive = types.BoolValue(dockerCurrentContext() == "orbstack")
 	return nil
 }
 
-// handleRestartIfNeeded checks if restart is needed and handles it
-func (r *DockerConfigResource) handleRestartIfNeeded(ctx context.Context) error {
-	// Check if OrbStack is running
-	status, err := r.getDockerStatus(ctx)
-	if err != nil {
-		return err
-	}
-
-	if status == "running" {
-		// Stop OrbStack
-		if _, _, err := runOrb(ctx, r.client.OrbPath, "stop"); err != nil {
-			return fmt.Errorf("failed to stop OrbStack: %w", err)
+// dockerCurrentContext returns the Docker CLI's current context, honouring
+// DOCKER_CONFIG; "default" when none is set.
+func dockerCurrentContext() string {
+	dir := os.Getenv("DOCKER_CONFIG")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "default"
 		}
-
-		// Start OrbStack
-		if _, _, err := runOrb(ctx, r.client.OrbPath, "start"); err != nil {
-			return fmt.Errorf("failed to start OrbStack: %w", err)
-		}
+		dir = filepath.Join(home, ".docker")
 	}
-
-	return nil
-}
-
-// getDockerStatus gets the current status of Docker engine
-func (r *DockerConfigResource) getDockerStatus(ctx context.Context) (string, error) {
-	// Check if OrbStack is running (which means Docker is available)
-	stdout, _, err := runOrb(ctx, r.client.OrbPath, "status")
+	b, err := os.ReadFile(filepath.Join(dir, "config.json"))
 	if err != nil {
-		return "stopped", nil
+		return "default"
 	}
-
-	status := strings.TrimSpace(stdout)
-	if status == "Running" {
-		return "running", nil
+	var c struct {
+		CurrentContext string `json:"currentContext"`
 	}
-	return "stopped", nil
-}
-
-// getDockerEndpoint gets the Docker daemon endpoint
-func (r *DockerConfigResource) getDockerEndpoint(ctx context.Context) (string, error) {
-	// Check if we can get Docker info
-	stdout, _, err := runOrb(ctx, r.client.OrbPath, "run", "docker", "info", "--format", "{{.ServerVersion}}")
-	if err != nil {
-		return "unix:///Users/username/.orbstack/run/docker.sock", nil
+	if json.Unmarshal(b, &c) != nil || c.CurrentContext == "" {
+		return "default"
 	}
-
-	if strings.TrimSpace(stdout) != "" {
-		return "unix:///Users/username/.orbstack/run/docker.sock", nil
-	}
-
-	return "unix:///Users/username/.orbstack/run/docker.sock", nil
-}
-
-// isContextActive checks if the orbstack Docker context is currently active
-func (r *DockerConfigResource) isContextActive(ctx context.Context) (bool, error) {
-	// Check current Docker context
-	stdout, _, err := runOrb(ctx, r.client.OrbPath, "run", "docker", "context", "ls", "--format", "{{.Name}}")
-	if err != nil {
-		return false, nil
-	}
-
-	// Check if orbstack context is in the list and active
-	lines := strings.Split(strings.TrimSpace(stdout), "\n")
-	for _, line := range lines {
-		if strings.TrimSpace(line) == "orbstack" {
-			return true, nil
-		}
-	}
-
-	return false, nil
+	return c.CurrentContext
 }

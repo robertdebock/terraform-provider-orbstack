@@ -2,8 +2,11 @@ package provider
 
 import (
 	"context"
+	"fmt"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -50,20 +53,22 @@ func (p *OrbStackProvider) Schema(_ context.Context, _ provider.SchemaRequest, r
 				Description: "Path to the orb executable. If not set, uses orb in PATH.",
 			},
 			"default_user": schema.StringAttribute{
-				Optional:    true,
-				Description: "Default user for SSH metadata (read-only usage).",
+				Optional:           true,
+				Description:        "Deprecated: ignored.",
+				DeprecationMessage: "default_user is ignored and will be removed in a future major version; use the machine's username attribute.",
 			},
 			"default_ssh_key_path": schema.StringAttribute{
-				Optional:    true,
-				Description: "Default SSH public key path for metadata/reporting.",
+				Optional:           true,
+				Description:        "Deprecated: ignored.",
+				DeprecationMessage: "default_ssh_key_path is ignored and will be removed in a future major version; see the machine's ssh_private_key_file attribute.",
 			},
 			"create_timeout": schema.StringAttribute{
 				Optional:    true,
-				Description: "Timeout for machine creation (e.g., 5m).",
+				Description: "Default create timeout for machines (for example `30m`), used when a machine has no `timeouts.create`. Defaults to `20m`.",
 			},
 			"delete_timeout": schema.StringAttribute{
 				Optional:    true,
-				Description: "Timeout for machine deletion (e.g., 5m).",
+				Description: "Default delete timeout for machines (for example `10m`), used when a machine has no `timeouts.delete`. Defaults to `5m`.",
 			},
 		},
 	}
@@ -81,8 +86,19 @@ func (p *OrbStackProvider) Configure(ctx context.Context, req provider.Configure
 		OrbPath:           stringOrDefault(data.OrbPath, "orb"),
 		DefaultUser:       stringOrDefault(data.DefaultUser, ""),
 		DefaultSSHKeyPath: stringOrDefault(data.DefaultSSHKeyPath, ""),
-		CreateTimeout:     stringOrDefault(data.CreateTimeout, "5m"),
-		DeleteTimeout:     stringOrDefault(data.DeleteTimeout, "5m"),
+		CreateTimeout:     stringOrDefault(data.CreateTimeout, ""),
+		DeleteTimeout:     stringOrDefault(data.DeleteTimeout, ""),
+	}
+	for attr, v := range map[string]string{"create_timeout": cfg.CreateTimeout, "delete_timeout": cfg.DeleteTimeout} {
+		if v == "" {
+			continue
+		}
+		if d, err := time.ParseDuration(v); err != nil || d <= 0 {
+			resp.Diagnostics.AddAttributeError(path.Root(attr), "Invalid duration", fmt.Sprintf("%q is not a positive duration such as 30m", v))
+		}
+	}
+	if resp.Diagnostics.HasError() {
+		return
 	}
 
 	tflog.Debug(ctx, "orbstack provider configured", map[string]any{"orb_path": cfg.OrbPath})

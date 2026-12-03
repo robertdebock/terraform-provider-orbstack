@@ -1,69 +1,124 @@
 # Resource: orbstack_machine
 
-The `orbstack_machine` resource creates and manages Linux machines in OrbStack.
+Creates and manages an OrbStack Linux machine. Requires OrbStack 2.2.0 or later (2.2.4+ recommended).
 
 ## Example Usage
 
 ```hcl
-resource "orbstack_machine" "vm" {
-  name            = "demo-vm"
-  image           = "ubuntu:noble"  # Use OS:VERSION format for specific versions
-  username        = "demo"           # Username for the default user
-  arch            = "arm64"          # Architecture: amd64 or arm64
-  default_machine = true             # Set this machine as the default
-  
-  cloud_init = <<-EOF
+resource "orbstack_machine" "web" {
+  name       = "web-1"
+  image      = "fedora:44" # pin a version; OrbStack's default version changes
+  arch       = "arm64"     # or "amd64" (Rosetta)
+  username   = "ansible"
+  cpus       = 2
+  memory_mib = 2048
+  disk_gib   = 16
+
+  cloud_init = <<-EOT
     #cloud-config
-    users:
-      - name: demo
-        sudo: ALL=(ALL) NOPASSWD:ALL
-        ssh_authorized_keys:
-          - ssh-rsa AAAAB3NzaC1yc2E...
-  EOF
+    packages:
+      - python3
+  EOT
+
+  timeouts = {
+    create = "30m"
+  }
+}
+```
+
+### Connecting with SSH or Ansible
+
+Machines don't run sshd: OrbStack proxies SSH for every machine through the
+host alias `orb` (`ssh <user>@<machine>@orb`). OrbStack adds
+`Include ~/.orbstack/ssh/config` to `~/.ssh/config`; `ssh_config_file` points
+to that file for tools that should not rely on the include.
+
+```hcl
+resource "local_file" "inventory" {
+  filename = "inventory.yml"
+  content = yamlencode({
+    all = {
+      hosts = {
+        (orbstack_machine.web.name) = {
+          ansible_host                 = orbstack_machine.web.ssh_host
+          ansible_user                 = orbstack_machine.web.ssh_user
+          ansible_ssh_private_key_file = orbstack_machine.web.ssh_private_key_file
+          ansible_ssh_common_args      = "-F ${orbstack_machine.web.ssh_config_file}"
+        }
+      }
+    }
+  })
+}
+```
+
+Machines reach each other by `ip_address` or `dns_name` (`<name>.orb.local`).
+
+### Isolated machine
+
+```hcl
+resource "orbstack_machine" "sandbox" {
+  name              = "sandbox"
+  image             = "debian:bookworm"
+  isolated          = true
+  isolate_network   = true
+  forward_ssh_agent = false
+  mounts            = ["/Users/me/src/project:/work"]
 }
 ```
 
 ## Argument Reference
 
-The following arguments are supported:
-
-| Name | Type | Required | Default | Description |
-|------|------|----------|---------|-------------|
-| `name` | `string` | Yes | - | The name of the machine |
-| `image` | `string` | No | `"ubuntu"` | The base image/distribution. Use OS:VERSION format for specific versions (e.g., ubuntu:noble, debian:bookworm) |
-| `username` | `string` | No | macOS username | Username for the default user |
-| `arch` | `string` | No | - | Architecture: `amd64` or `arm64` |
-| `cloud_init` | `string` | No | - | Cloud-init user data passed during creation |
-| `cloud_init_file` | `string` | No | - | Path to a cloud-init user data file. Overrides `cloud_init` if both set |
-| `validate_image` | `bool` | No | `false` | Validate image exists before create; fail fast if unknown |
-| `power_state` | `string` | No | - | Desired power state: `running` or `stopped` |
-| `default_machine` | `bool` | No | `false` | Set this machine as the default machine for OrbStack. Only one machine can be the default. |
+| Name | Type | Default | Description |
+|------|------|---------|-------------|
+| `name` | string | required | Machine name: letters, digits, dots and hyphens, starting with a letter or digit. Changing it renames the machine in place. |
+| `image` | string | `"ubuntu"` | `DISTRO[:VERSION]`, for example `fedora:44`, `debian:bookworm`, `alma:9`. See `orb create --help` for the list. **Replaces** the machine. |
+| `arch` | string | host architecture | `arm64` or `amd64`. **Replaces** the machine. |
+| `username` | string | macOS username | Default user (passwordless sudo). **Replaces** the machine. |
+| `cloud_init` | string | - | cloud-init user data. Applied once at creation; `orb create` waits until cloud-init has finished. Conflicts with `cloud_init_file`. **Replaces** the machine. |
+| `cloud_init_file` | string | - | Path to a cloud-init file. Only the path is tracked; use `cloud_init = file("...")` to replace the machine when the content changes. **Replaces** the machine. |
+| `cpus` | number | unlimited | CPU core limit. Changed in place. |
+| `memory_mib` | number | unlimited | Memory limit in MiB. Changed in place. |
+| `disk_gib` | number | unlimited | Disk usage limit in GiB. Changed in place. |
+| `isolated` | bool | `false` | Isolated machine: no file sharing or macOS integration. **Replaces** the machine. |
+| `isolate_network` | bool | `false` | Block an isolated machine from other machines and host IPs. Requires `isolated`. **Replaces** the machine. |
+| `forward_ssh_agent` | bool | - | Forward the SSH agent into an isolated machine. Requires `isolated` (other machines always forward it). **Replaces** the machine. |
+| `mounts` | list(string) | - | `SOURCE[:DEST]` host directories for an isolated machine. Requires `isolated`. **Replaces** the machine. |
+| `power_state` | string | `running` | `running` or `stopped`. |
+| `default_machine` | bool | - | `true` makes this OrbStack's default machine (and keeps it so). `false` or unset leaves the default alone: OrbStack cannot unset it and makes the first machine the default itself. |
+| `timeouts` | object | create `20m`, update `10m`, delete `5m` | Operation timeouts. The provider settings `create_timeout`/`delete_timeout` change the defaults. |
+| `validate_image` | bool | - | **Deprecated**, ignored. |
 
 ## Attributes Reference
 
-In addition to all arguments above, the following attributes are exported:
+| Name | Description |
+|------|-------------|
+| `id` | OrbStack machine ID (stable across renames). |
+| `distro`, `version` | Distribution and version as reported by OrbStack. |
+| `status` | `running`, `stopped` or `provisioning`. |
+| `ip_address`, `ipv6_address` | Addresses on OrbStack's bridge network; empty while stopped. |
+| `dns_name` | `<name>.orb.local`. |
+| `ssh_host` | `orb` (host alias defined in `ssh_config_file`). |
+| `ssh_user` | `<username>@<name>`. |
+| `ssh_port` | `32222`, OrbStack's SSH server on 127.0.0.1. |
+| `ssh_private_key_file` | `~/.orbstack/ssh/id_ed25519`. |
+| `ssh_config_file` | `~/.orbstack/ssh/config`. |
+| `created_at` | **Deprecated**, always null. |
 
-| Name | Type | Description |
-|------|------|-------------|
-| `id` | `string` | The unique identifier of the machine |
-| `name` | `string` | The name of the machine |
-| `image` | `string` | The base image used (may include OS:VERSION format) |
-| `username` | `string` | The username for the default user |
-| `arch` | `string` | The architecture of the machine |
-| `status` | `string` | The current status of the machine |
-| `ip_address` | `string` | The IP address of the machine |
-| `ssh_host` | `string` | SSH host (usually same as ip_address) |
-| `ssh_port` | `number` | SSH port |
-| `created_at` | `string` | Creation time as reported by orb info |
-| `power_state` | `string` | Current power state (running, stopped, etc.) |
-| `default_machine` | `bool` | Whether this machine is the current default machine |
+## Behaviour
 
-## Notes
+- A machine deleted outside Terraform is removed from state and planned for
+  creation again; destroying an already-deleted machine succeeds.
+- If a machine with the same name already exists, creation fails instead of
+  adopting it. Use `terraform import` to manage it.
+- If `orb create` fails after the machine was created (for example a timeout),
+  the machine is kept in state as tainted and replaced on the next apply, so
+  nothing is orphaned.
+- The Fedora, Debian and Ubuntu container images don't all include Python;
+  install it with cloud-init (`packages: [python3]`) before running Ansible.
 
-- The machine is recreated if any immutable attributes change (image, cloud_init, cloud_init_file, username, arch)
-- Cloud-init data is passed during machine creation and may not be applied if the image doesn't support it
-- Use `validate_image = true` to ensure the image exists before attempting to create the machine
-- The `cloud_init_file` argument takes precedence over `cloud_init` if both are specified
-- **Architecture**: Use `arch = "arm64"` for Apple Silicon or `arch = "amd64"` for Intel-based systems. If an invalid architecture is specified, OrbStack will return an error during creation.
-- **Username**: If not specified, defaults to your macOS username
-- **Default Machine**: Only one machine can be set as the default at a time. Setting `default_machine = true` on one machine will automatically unset the default status from any other machine. The default machine is the one you connect to when running `orb` without specifying a machine name.
+## Import
+
+```shell
+terraform import orbstack_machine.web web-1          # by name
+terraform import orbstack_machine.web 01M8XK6PNJ...  # by OrbStack ID
+```
