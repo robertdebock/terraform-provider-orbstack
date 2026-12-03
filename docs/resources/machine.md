@@ -77,7 +77,7 @@ resource "orbstack_machine" "sandbox" {
 | `cloud_init` | string | - | cloud-init user data. Applied once at creation; `orb create` waits until cloud-init has finished. Conflicts with `cloud_init_file`. **Replaces** the machine. |
 | `cloud_init_file` | string | - | Path to a cloud-init file. Only the path is tracked; use `cloud_init = file("...")` to replace the machine when the content changes. **Replaces** the machine. |
 | `cpus` | number | unlimited | CPU core limit. Changed in place. |
-| `memory_mib` | number | unlimited | Memory limit in MiB. Changed in place. |
+| `memory_mib` | number | unlimited | Memory limit in MiB, at least `1024` (OrbStack's minimum). Changed in place. |
 | `disk_gib` | number | unlimited | Disk usage limit in GiB. Changed in place. |
 | `isolated` | bool | `false` | Isolated machine: no file sharing or macOS integration. **Replaces** the machine. |
 | `isolate_network` | bool | `false` | Block an isolated machine from other machines and host IPs. Requires `isolated`. **Replaces** the machine. |
