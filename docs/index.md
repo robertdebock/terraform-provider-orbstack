@@ -26,7 +26,7 @@ resource "orbstack_machine" "vm" {
 
 ## Requirements
 
-- macOS with **OrbStack 2.2.0+** (2.2.4+ recommended)
+- macOS with **OrbStack 2.2.0+**; **2.3.0+** for static IPs, pause, Touch ID sudo and NixOS configurations, and the newest settings
 - **Terraform 1.6+**
 
 ## Provider Configuration

@@ -25,6 +25,8 @@ type K8sModel struct {
 	ID             types.String `tfsdk:"id"`
 	Enabled        types.Bool   `tfsdk:"enabled"`
 	ExposeServices types.Bool   `tfsdk:"expose_services"`
+	UseDomain      types.Bool   `tfsdk:"kubeconfig_use_domain"`
+	TLSSAN         types.String `tfsdk:"tls_san"`
 	Restart        types.Bool   `tfsdk:"restart"`
 	Status         types.String `tfsdk:"status"`
 	KubeconfigPath types.String `tfsdk:"kubeconfig_path"`
@@ -51,8 +53,10 @@ func (r *K8sResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 				Required:    true,
 				Description: "Run Kubernetes (`orb start k8s` / `orb stop k8s`, which also set `k8s.enable`). Applies without a restart; waits until the API server is up or down.",
 			},
-			"expose_services": optionalComputedBool("Expose Kubernetes services to the LAN instead of localhost only (`k8s.expose_services`). Needs a restart."),
-			"restart":         restartAttribute(),
+			"expose_services":       optionalComputedBool("Expose Kubernetes services to the LAN instead of localhost only (`k8s.expose_services`). Needs a restart."),
+			"kubeconfig_use_domain": optionalComputedBool("Use the `k8s.orb.local` domain as the API server address in kubeconfig (`k8s.kubeconfig_use_domain`). Needs a restart."),
+			"tls_san":               optionalComputedString("Extra names or IPs for the API server certificate, comma-separated (`k8s.tls_san`). Needs a restart."),
+			"restart":               restartAttribute(),
 			"status": schema.StringAttribute{
 				Computed:    true,
 				Description: "`running`, `stopped` (enabled, API server not reachable) or `disabled`.",
@@ -126,6 +130,8 @@ func (r *K8sResource) Delete(ctx context.Context, _ resource.DeleteRequest, resp
 func (r *K8sResource) apply(ctx context.Context, data *K8sModel, addError func(string, string)) {
 	want := map[string]string{}
 	wantBool(want, "k8s.expose_services", data.ExposeServices)
+	wantBool(want, "k8s.kubeconfig_use_domain", data.UseDomain)
+	wantString(want, "k8s.tls_san", data.TLSSAN)
 	_, needsRestart, err := applyOrbConfig(ctx, r.client, want)
 	if err != nil {
 		addError("Failed to apply Kubernetes configuration", err.Error())
@@ -182,6 +188,8 @@ func (r *K8sResource) read(ctx context.Context, data *K8sModel) error {
 	enabled := m["k8s.enable"] == "true"
 	data.Enabled = types.BoolValue(enabled)
 	data.ExposeServices = readBool(m, "k8s.expose_services")
+	data.UseDomain = readBool(m, "k8s.kubeconfig_use_domain")
+	data.TLSSAN = readString(m, "k8s.tls_san")
 	data.Status = types.StringValue(k8sStatus(enabled))
 	data.KubeconfigPath = types.StringValue(kubeconfigPath())
 	return nil

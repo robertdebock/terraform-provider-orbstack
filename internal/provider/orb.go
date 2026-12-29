@@ -31,7 +31,12 @@ func (e *orbError) Error() string {
 	if msg == "" {
 		msg = e.Err.Error()
 	}
-	return fmt.Sprintf("orb %s: %s", strings.Join(e.Args, " "), msg)
+	msg = fmt.Sprintf("orb %s: %s", strings.Join(e.Args, " "), msg)
+	// Proxy URLs can hold credentials: keep them out of diagnostics.
+	if len(e.Args) == 4 && e.Args[2] == "network_proxy" && e.Args[3] != "" {
+		msg = strings.ReplaceAll(msg, e.Args[3], "(redacted)")
+	}
+	return msg
 }
 
 func (e *orbError) Unwrap() error { return e.Err }
@@ -122,6 +127,11 @@ type orbMachineConfig struct {
 	CPULimit        *int64     `json:"cpu_limit"`
 	DiskLimitBytes  *int64     `json:"disk_limit_bytes"`
 	Mounts          []orbMount `json:"mounts"`
+	StaticIP4       string     `json:"static_ip4"`
+	HTTPPort        *int64     `json:"http_port"`
+	HTTPSPort       *int64     `json:"https_port"`
+	HTTPSRedirect   *bool      `json:"https_redirect"` // omitted for "default"
+	TouchIDSudo     bool       `json:"touch_id_sudo"`
 }
 
 // orbMount is a selective host mount of an isolated machine.
@@ -183,12 +193,30 @@ func defaultMachine(ctx context.Context, cfg *ClientConfig) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
-// setMachineConfig sets machine.<name>.<key> = value.
-func setMachineConfig(ctx context.Context, cfg *ClientConfig, name, key, value string) error {
+// setMachineConfig sets machine.<name>.<key> = value. It reports whether the
+// change only applies after the machine is restarted.
+func setMachineConfig(ctx context.Context, cfg *ClientConfig, name, key, value string) (bool, error) {
 	configMu.Lock()
 	defer configMu.Unlock()
-	_, err := runOrbRetry(ctx, cfg.OrbPath, "config", "set", fmt.Sprintf("machine.%s.%s", name, key), value)
-	return err
+	args := []string{"config", "set", fmt.Sprintf("machine.%s.%s", name, key), value}
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		_, stderr, err := runOrb(ctx, cfg.OrbPath, args...)
+		if err == nil {
+			return machineRestartRequested(stderr), nil
+		}
+		lastErr = &orbError{Args: args, Stderr: stderr, Err: err}
+		if !isTransient(lastErr) || sleepCtx(ctx, time.Duration(attempt+1)*time.Second) != nil {
+			break
+		}
+	}
+	return false, lastErr
+}
+
+// machineRestartRequested recognises `orb config set`'s hint for machine
+// settings that only apply when the machine starts.
+func machineRestartRequested(stderr string) bool {
+	return strings.Contains(stderr, "Restart the machine")
 }
 
 // createArgs holds the inputs for `orb create`.
@@ -205,6 +233,9 @@ type createArgs struct {
 	IsolateNetwork  bool
 	ForwardSSHAgent bool
 	Mounts          []string
+	StaticIP        string
+	TouchIDSudo     bool
+	NixOSConfig     string
 }
 
 // args returns the orb command line for creating the machine.
@@ -239,6 +270,15 @@ func (c createArgs) args() []string {
 	}
 	for _, m := range c.Mounts {
 		a = append(a, "--mount", m)
+	}
+	if c.StaticIP != "" {
+		a = append(a, "--ip", c.StaticIP)
+	}
+	if c.TouchIDSudo {
+		a = append(a, "--touch-id-sudo")
+	}
+	if c.NixOSConfig != "" {
+		a = append(a, "--config", c.NixOSConfig)
 	}
 	return append(a, c.Image, c.Name)
 }

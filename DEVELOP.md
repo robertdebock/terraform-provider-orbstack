@@ -26,7 +26,7 @@
 go test ./...
 
 # Acceptance tests: create and destroy real OrbStack machines named pb-tfacc-*.
-# Needs OrbStack 2.2+ and terraform in PATH. Takes about 6 minutes.
+# Needs OrbStack 2.3+ and terraform in PATH. Takes about 6 minutes.
 TF_ACC=1 go test ./internal/provider -run TestAcc -v -timeout 60m
 
 # Global settings tests (orbstack_config, _docker_config, _network_config,

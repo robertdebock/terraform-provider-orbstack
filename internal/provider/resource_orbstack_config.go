@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
@@ -27,15 +28,19 @@ type OrbStackConfigResource struct {
 }
 
 type OrbStackConfigModel struct {
-	ID             types.String `tfsdk:"id"`
-	CPU            types.Int64  `tfsdk:"cpu"`
-	MemoryMib      types.Int64  `tfsdk:"memory_mib"`
-	StartAtLogin   types.Bool   `tfsdk:"start_at_login"`
-	PauseOnSleep   types.Bool   `tfsdk:"pause_on_sleep"`
-	RosettaEnabled types.Bool   `tfsdk:"rosetta_enabled"`
-	SetupUserAdmin types.Bool   `tfsdk:"setup_user_admin"`
-	Restart        types.Bool   `tfsdk:"restart"`
-	Status         types.String `tfsdk:"status"`
+	ID                   types.String `tfsdk:"id"`
+	CPU                  types.Int64  `tfsdk:"cpu"`
+	MemoryMib            types.Int64  `tfsdk:"memory_mib"`
+	StartAtLogin         types.Bool   `tfsdk:"start_at_login"`
+	PauseOnSleep         types.Bool   `tfsdk:"pause_on_sleep"`
+	RosettaEnabled       types.Bool   `tfsdk:"rosetta_enabled"`
+	SetupUserAdmin       types.Bool   `tfsdk:"setup_user_admin"`
+	WaitForContainerStop types.Bool   `tfsdk:"wait_for_container_stop"`
+	DataDiscard          types.String `tfsdk:"data_discard"`
+	AllowDataBackup      types.Bool   `tfsdk:"allow_data_backup"`
+	HideSharedVolume     types.Bool   `tfsdk:"hide_shared_volume"`
+	Restart              types.Bool   `tfsdk:"restart"`
+	Status               types.String `tfsdk:"status"`
 }
 
 // orbstackConfigKeys maps attributes to `orb config` keys.
@@ -67,11 +72,20 @@ func (r *OrbStackConfigResource) Schema(_ context.Context, _ resource.SchemaRequ
 				Validators:    []validator.Int64{int64validator.AtLeast(1)},
 				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 			},
-			"start_at_login":   optionalComputedBool("Start OrbStack at login (`app.start_at_login`)."),
-			"pause_on_sleep":   optionalComputedBool("Pause OrbStack while the Mac sleeps (`power.pause_in_sleep`). Needs a restart."),
-			"rosetta_enabled":  optionalComputedBool("Use Rosetta to run amd64 code (`rosetta`). Needs a restart."),
-			"setup_user_admin": optionalComputedBool("Use admin privileges for setup (`setup.use_admin`). Needs a restart."),
-			"restart":          restartAttribute(),
+			"start_at_login":          optionalComputedBool("Start OrbStack at login (`app.start_at_login`)."),
+			"pause_on_sleep":          optionalComputedBool("Pause OrbStack while the Mac sleeps (`power.pause_in_sleep`). Needs a restart."),
+			"rosetta_enabled":         optionalComputedBool("Use Rosetta to run amd64 code (`rosetta`). Needs a restart."),
+			"setup_user_admin":        optionalComputedBool("Use admin privileges for setup (`setup.use_admin`). Needs a restart."),
+			"wait_for_container_stop": optionalComputedBool("Wait for containers to stop before OrbStack stops (`app.wait_for_container_stop`)."),
+			"data_discard": schema.StringAttribute{
+				Optional: true, Computed: true,
+				Description:   "When deleted space is returned to macOS (`data.discard`): `sync`, `async` or `off`. Needs a restart.",
+				Validators:    []validator.String{stringvalidator.OneOf("sync", "async", "off")},
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"allow_data_backup":  optionalComputedBool("Include OrbStack's data in Time Machine backups (`data_allow_backup`)."),
+			"hide_shared_volume": optionalComputedBool("Hide the OrbStack volume from the Desktop and Finder sidebar (`mount_hide_shared`). Needs a restart."),
+			"restart":            restartAttribute(),
 			"status": schema.StringAttribute{
 				Computed:    true,
 				Description: "OrbStack status (`running` or `stopped`).",
@@ -144,6 +158,10 @@ func (r *OrbStackConfigResource) apply(ctx context.Context, data *OrbStackConfig
 	wantBool(want, k.sleep, data.PauseOnSleep)
 	wantBool(want, k.rosetta, data.RosettaEnabled)
 	wantBool(want, k.admin, data.SetupUserAdmin)
+	wantBool(want, "app.wait_for_container_stop", data.WaitForContainerStop)
+	wantString(want, "data.discard", data.DataDiscard)
+	wantBool(want, "data_allow_backup", data.AllowDataBackup)
+	wantBool(want, "mount_hide_shared", data.HideSharedVolume)
 	_, needsRestart, err := applyOrbConfig(ctx, r.client, want)
 	if err != nil {
 		addError("Failed to apply OrbStack configuration", err.Error())
@@ -170,6 +188,10 @@ func (r *OrbStackConfigResource) read(ctx context.Context, data *OrbStackConfigM
 	data.PauseOnSleep = readBool(m, k.sleep)
 	data.RosettaEnabled = readBool(m, k.rosetta)
 	data.SetupUserAdmin = readBool(m, k.admin)
+	data.WaitForContainerStop = readBool(m, "app.wait_for_container_stop")
+	data.DataDiscard = readString(m, "data.discard")
+	data.AllowDataBackup = readBool(m, "data_allow_backup")
+	data.HideSharedVolume = readBool(m, "mount_hide_shared")
 	data.Status = types.StringValue(orbStatus(ctx, r.client))
 	return nil
 }

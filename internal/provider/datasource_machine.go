@@ -33,6 +33,14 @@ type MachineDataSourceModel struct {
 	MemoryMiB         types.Int64  `tfsdk:"memory_mib"`
 	DiskGiB           types.Int64  `tfsdk:"disk_gib"`
 	Isolated          types.Bool   `tfsdk:"isolated"`
+	IsolateNetwork    types.Bool   `tfsdk:"isolate_network"`
+	ForwardSSHAgent   types.Bool   `tfsdk:"forward_ssh_agent"`
+	Mounts            types.List   `tfsdk:"mounts"`
+	StaticIP          types.String `tfsdk:"static_ip"`
+	HTTPPort          types.Int64  `tfsdk:"http_port"`
+	HTTPSPort         types.Int64  `tfsdk:"https_port"`
+	HTTPSRedirect     types.Bool   `tfsdk:"https_redirect"`
+	TouchIDSudo       types.Bool   `tfsdk:"touch_id_sudo"`
 	Status            types.String `tfsdk:"status"`
 	IPAddress         types.String `tfsdk:"ip_address"`
 	IPv6Address       types.String `tfsdk:"ipv6_address"`
@@ -71,7 +79,15 @@ func (d *MachineDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			"memory_mib":           schema.Int64Attribute{Computed: true, Description: "Memory limit in MiB; null when unlimited."},
 			"disk_gib":             schema.Int64Attribute{Computed: true, Description: "Disk limit in GiB; null when unlimited."},
 			"isolated":             schema.BoolAttribute{Computed: true, Description: "Whether the machine is isolated."},
-			"status":               computed("Current state (running, stopped, provisioning)."),
+			"isolate_network":      schema.BoolAttribute{Computed: true, Description: "Whether an isolated machine is also blocked from other machines and host IPs."},
+			"forward_ssh_agent":    schema.BoolAttribute{Computed: true, Description: "Whether the SSH agent is forwarded into the machine."},
+			"mounts":               schema.ListAttribute{Computed: true, ElementType: types.StringType, Description: "Selective host mounts of an isolated machine, as `SOURCE:DEST`."},
+			"static_ip":            computed("Configured static IPv4 address; null when assigned by OrbStack."),
+			"http_port":            schema.Int64Attribute{Computed: true, Description: "Port behind `http://<name>.orb.local`; null when detected by OrbStack."},
+			"https_port":           schema.Int64Attribute{Computed: true, Description: "Port behind `https://<name>.orb.local`; null when detected by OrbStack."},
+			"https_redirect":       schema.BoolAttribute{Computed: true, Description: "HTTP to HTTPS redirect; null when following the global setting."},
+			"touch_id_sudo":        schema.BoolAttribute{Computed: true, Description: "Whether sudo is confirmed with Touch ID."},
+			"status":               computed("Current state (running, paused, stopped, provisioning)."),
 			"ip_address":           computed("IPv4 address; empty while stopped."),
 			"ipv6_address":         computed("IPv6 address; empty while stopped."),
 			"dns_name":             computed("DNS name, `<name>.orb.local`."),
@@ -140,6 +156,23 @@ func (d *MachineDataSource) Read(ctx context.Context, req datasource.ReadRequest
 	data.MemoryMiB = optionalInt(rec.Config.MemoryLimitMiB, 1)
 	data.DiskGiB = optionalInt(rec.Config.DiskLimitBytes, 1<<30)
 	data.Isolated = types.BoolValue(rec.Config.Isolated)
+	data.IsolateNetwork = types.BoolValue(rec.Config.IsolateNetwork)
+	data.ForwardSSHAgent = types.BoolValue(rec.Config.ForwardSSHAgent)
+	mounts := []string{}
+	for _, m := range rec.Config.Mounts {
+		mounts = append(mounts, m.Source+":"+m.Destination)
+	}
+	list, diags := types.ListValueFrom(ctx, types.StringType, mounts)
+	resp.Diagnostics.Append(diags...)
+	data.Mounts = list
+	data.StaticIP = types.StringNull()
+	if rec.Config.StaticIP4 != "" {
+		data.StaticIP = types.StringValue(rec.Config.StaticIP4)
+	}
+	data.HTTPPort = optionalInt(rec.Config.HTTPPort, 1)
+	data.HTTPSPort = optionalInt(rec.Config.HTTPSPort, 1)
+	data.HTTPSRedirect = types.BoolPointerValue(rec.Config.HTTPSRedirect)
+	data.TouchIDSudo = types.BoolValue(rec.Config.TouchIDSudo)
 	data.Status = types.StringValue(rec.State)
 	data.IPAddress = types.StringValue(info.IP4)
 	data.IPv6Address = types.StringValue(info.IP6)

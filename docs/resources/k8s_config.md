@@ -26,7 +26,9 @@ provider "kubernetes" {
 |------|------|-------------|
 | `enabled` | bool | Required. Run Kubernetes (`k8s.enable`). |
 | `expose_services` | bool | Expose services to the LAN instead of localhost only (`k8s.expose_services`). Needs a restart; read from OrbStack when unset. |
-| `restart` | bool | Restart OrbStack when `expose_services` changes. Default `true`; see [`orbstack_config`](config.md#restarts). |
+| `kubeconfig_use_domain` | bool | Use `k8s.orb.local` as the API server address (`k8s.kubeconfig_use_domain`). Needs a restart. |
+| `tls_san` | string | Extra names or IPs for the API server certificate, comma-separated (`k8s.tls_san`). Needs a restart. |
+| `restart` | bool | Restart OrbStack when a changed setting needs it. Default `true`; see [`orbstack_config`](config.md#restarts). |
 
 ## Attributes Reference
 
