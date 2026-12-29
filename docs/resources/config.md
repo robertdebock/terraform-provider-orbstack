@@ -25,6 +25,10 @@ resource "orbstack_config" "main" {
 | `pause_on_sleep` | bool | `power.pause_in_sleep` | yes | Pause OrbStack while the Mac sleeps. |
 | `rosetta_enabled` | bool | `rosetta` | yes | Use Rosetta to run amd64 code. |
 | `setup_user_admin` | bool | `setup.use_admin` | yes | Use admin privileges for setup. |
+| `wait_for_container_stop` | bool | `app.wait_for_container_stop` | no | Wait for containers to stop before OrbStack stops. |
+| `data_discard` | string | `data.discard` | yes | Return deleted space to macOS: `sync`, `async` or `off`. |
+| `allow_data_backup` | bool | `data_allow_backup` | no | Include OrbStack's data in Time Machine backups. |
+| `hide_shared_volume` | bool | `mount_hide_shared` | yes | Hide the OrbStack volume from Desktop and Finder. |
 | `restart` | bool | - | - | Restart OrbStack when a changed setting needs it. Default `true`; see below. |
 
 ## Attributes Reference

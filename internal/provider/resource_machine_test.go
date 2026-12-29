@@ -2,6 +2,7 @@ package provider
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -229,6 +230,187 @@ resource "orbstack_machine" "test" {
 	})
 }
 
+// Static IP, domain ports and redirect: at creation, changed, removed; pause.
+func TestAccMachine_networkAndPause(t *testing.T) {
+	name := randName("net")
+	var ip1, ip2, id string
+	if os.Getenv(resource.EnvTfAcc) != "" {
+		ip1, ip2 = staticIP(t, 201), staticIP(t, 202)
+	}
+	cfg := func(extra string) string {
+		return fmt.Sprintf(`
+resource "orbstack_machine" "test" {
+  name  = %q
+  image = "alpine:3.23"
+  %s
+}
+data "orbstack_machine" "test" {
+  name = orbstack_machine.test.id
+}`, name, extra)
+	}
+	inPlace := resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(addr, plancheck.ResourceActionUpdate)}}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckMachinesDestroyed,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg(fmt.Sprintf("static_ip = %q\n  http_port = 8080\n  https_port = 8443\n  https_redirect = false", ip1)),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(addr, "ip_address", ip1),
+					resource.TestCheckResourceAttr(addr, "http_port", "8080"),
+					resource.TestCheckResourceAttr(addr, "https_redirect", "false"),
+					resource.TestCheckResourceAttr("data.orbstack_machine.test", "static_ip", ip1),
+					resource.TestCheckResourceAttr("data.orbstack_machine.test", "https_port", "8443"),
+					resource.TestCheckResourceAttrWith(addr, "id", func(v string) error { id = v; return nil }),
+				),
+			},
+			{ResourceName: addr, ImportState: true, ImportStateVerify: true, ImportStateVerifyIgnore: []string{"timeouts"}},
+			{
+				Config: cfg(fmt.Sprintf("static_ip = %q\n  http_port = 9090\n  https_redirect = true", ip2)), ConfigPlanChecks: inPlace,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(addr, "ip_address", ip2),
+					resource.TestCheckResourceAttr(addr, "http_port", "9090"),
+					resource.TestCheckNoResourceAttr(addr, "https_port"),
+					resource.TestCheckResourceAttr(addr, "https_redirect", "true"),
+					resource.TestCheckResourceAttrWith(addr, "id", func(v string) error {
+						if v != id {
+							return fmt.Errorf("machine was replaced")
+						}
+						return nil
+					}),
+				),
+			},
+			{
+				Config: cfg(fmt.Sprintf("static_ip = %q\n  https_redirect = false", ip1)), ConfigPlanChecks: inPlace,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(addr, "ip_address", ip1),
+					resource.TestCheckResourceAttr(addr, "https_redirect", "false"),
+				),
+			},
+			{
+				Config: cfg(`power_state = "paused"`), ConfigPlanChecks: inPlace,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(addr, "status", "paused"),
+					resource.TestCheckResourceAttr(addr, "power_state", "paused"),
+					resource.TestCheckNoResourceAttr(addr, "static_ip"),
+					resource.TestCheckNoResourceAttr(addr, "http_port"),
+					resource.TestCheckNoResourceAttr(addr, "https_redirect"),
+				),
+			},
+			{RefreshState: true, ExpectNonEmptyPlan: false},
+			// A setting that needs a restart leaves a paused machine paused.
+			{Config: cfg(fmt.Sprintf("power_state = \"paused\"\n  static_ip = %q", ip1)), Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(addr, "status", "paused"),
+				resource.TestCheckResourceAttr(addr, "static_ip", ip1),
+			)},
+			{Config: cfg(`power_state = "stopped"`), Check: resource.TestCheckResourceAttr(addr, "status", "stopped")},
+			{Config: cfg(`power_state = "paused"`), Check: resource.TestCheckResourceAttr(addr, "status", "paused")},
+			{Config: cfg(`power_state = "running"`), Check: resource.TestCheckResourceAttr(addr, "status", "running")},
+		},
+	})
+}
+
+// Isolation settings change in place.
+func TestAccMachine_isolationInPlace(t *testing.T) {
+	name := randName("tog")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "hello"), []byte("mounted"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := func(extra string) string {
+		return fmt.Sprintf(`
+resource "orbstack_machine" "test" {
+  name  = %q
+  image = "alpine:3.23"
+  %s
+}`, name, extra)
+	}
+	inPlace := resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(addr, plancheck.ResourceActionUpdate)}}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckMachinesDestroyed,
+		Steps: []resource.TestStep{
+			{Config: cfg(""), Check: resource.TestCheckResourceAttr(addr, "forward_ssh_agent", "true")},
+			{
+				Config: cfg(fmt.Sprintf("isolated = true\n  isolate_network = true\n  mounts = [\"%s:/mnt/tfacc\"]", dir)), ConfigPlanChecks: inPlace,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(addr, "isolated", "true"),
+					resource.TestCheckResourceAttr(addr, "isolate_network", "true"),
+					resource.TestCheckResourceAttr(addr, "forward_ssh_agent", "false"),
+					testAccCheckInMachine(name, []string{"cat", "/mnt/tfacc/hello"}, "mounted"),
+				),
+			},
+			{
+				Config: cfg("isolated = true\n  forward_ssh_agent = true"), ConfigPlanChecks: inPlace,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(addr, "isolate_network", "false"),
+					resource.TestCheckResourceAttr(addr, "forward_ssh_agent", "true"),
+					testAccCheckInMachine(name, []string{"sh", "-c", "test -e /mnt/tfacc/hello && echo present || echo gone"}, "gone"),
+				),
+			},
+			{
+				Config: cfg(""), ConfigPlanChecks: inPlace,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(addr, "isolated", "false"),
+					resource.TestCheckResourceAttr(addr, "forward_ssh_agent", "true"),
+					testAccCheckInMachine(name, []string{"sh", "-c", "test -d /mnt/mac/Users && echo shared"}, "shared"),
+				),
+			},
+		},
+	})
+}
+
+// Touch ID sudo (needs PAM, so Ubuntu) and a NixOS configuration file.
+func TestAccMachine_touchIDAndNixOS(t *testing.T) {
+	ubuntu, nixos := randName("tid"), randName("nix")
+	file := filepath.Join(t.TempDir(), "configuration.nix")
+	nix := "{ ... }: { imports = [ /etc/nixos/orbstack-defaults.nix ]; environment.etc.tfacc.text = \"from-nix\"; system.stateVersion = \"25.11\"; }\n"
+	if err := os.WriteFile(file, []byte(nix), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := func(touch bool) string {
+		return fmt.Sprintf(`
+resource "orbstack_machine" "test" {
+  name          = %q
+  image         = "ubuntu:noble"
+  touch_id_sudo = %t
+}
+resource "orbstack_machine" "nixos" {
+  name         = %q
+  image        = "nixos:25.11"
+  nixos_config = %q
+}`, ubuntu, touch, nixos, file)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckMachinesDestroyed,
+		Steps: []resource.TestStep{
+			{Config: cfg(true), Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(addr, "touch_id_sudo", "true"),
+				testAccCheckInMachine(nixos, []string{"cat", "/etc/tfacc"}, "from-nix"),
+			)},
+			{Config: cfg(false), Check: resource.TestCheckResourceAttr(addr, "touch_id_sudo", "false")},
+		},
+	})
+}
+
+// staticIP returns a host address in the machine subnet (the second half of
+// network.subnet4).
+func staticIP(t *testing.T, host byte) string {
+	t.Helper()
+	p, err := netip.ParsePrefix(orbConfigT(t)["network.subnet4"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := p.Masked().Addr().As4()
+	a[2]++
+	a[3] = host
+	return netip.AddrFrom4(a).String()
+}
+
 // A machine deleted outside Terraform must be planned for re-creation, not
 // break plan or destroy.
 func TestAccMachine_disappears(t *testing.T) {
@@ -439,7 +621,11 @@ func TestAccMachine_validation(t *testing.T) {
 	cases := map[string]struct{ body, err string }{
 		"bad name":          {`name = "bad_name"`, `must start with a letter or digit`},
 		"bad arch":          {`name = "pb-tfacc-x"` + "\n" + `arch = "aarch64"`, `value must be one of`},
-		"bad power state":   {`name = "pb-tfacc-x"` + "\n" + `power_state = "paused"`, `value must be one of`},
+		"bad power state":   {`name = "pb-tfacc-x"` + "\n" + `power_state = "suspended"`, `value must be one of`},
+		"bad static ip":     {`name = "pb-tfacc-x"` + "\n" + `static_ip = "fd00::1"`, `Invalid IPv4 address`},
+		"bad port":          {`name = "pb-tfacc-x"` + "\n" + `http_port = 70000`, `must be between`},
+		"nixos w/o nixos":   {`name = "pb-tfacc-x"` + "\n" + `nixos_config = "/tmp/x.nix"`, `requires a NixOS image`},
+		"mount with comma":  {`name = "pb-tfacc-x"` + "\n" + `isolated = true` + "\n" + `mounts = ["/tmp/a,b"]`, `without commas`},
 		"cloud-init twice":  {`name = "pb-tfacc-x"` + "\n" + `cloud_init = "x"` + "\n" + `cloud_init_file = "/tmp/x"`, `cannot be specified when`},
 		"isolate w/o iso":   {`name = "pb-tfacc-x"` + "\n" + `isolate_network = true`, `isolate_network requires isolated`},
 		"mounts w/o iso":    {`name = "pb-tfacc-x"` + "\n" + `mounts = ["/tmp"]`, `mounts requires isolated`},

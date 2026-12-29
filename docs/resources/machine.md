@@ -1,6 +1,7 @@
 # Resource: orbstack_machine
 
-Creates and manages an OrbStack Linux machine. Requires OrbStack 2.2.0 or later (2.2.4+ recommended).
+Creates and manages an OrbStack Linux machine. Requires OrbStack 2.2.0 or later;
+`static_ip`, `touch_id_sudo`, `nixos_config` and `power_state = "paused"` require 2.3.0 or later.
 
 ## Example Usage
 
@@ -66,6 +67,31 @@ resource "orbstack_machine" "sandbox" {
 }
 ```
 
+### Networking
+
+```hcl
+resource "orbstack_machine" "app" {
+  name           = "app"
+  image          = "ubuntu:noble"
+  static_ip      = "192.168.139.200" # in the second half of network.subnet4
+  http_port      = 3000              # http://app.orb.local
+  https_port     = 3443
+  https_redirect = false
+}
+```
+
+### NixOS
+
+```hcl
+resource "orbstack_machine" "nix" {
+  name         = "nix"
+  image        = "nixos"
+  nixos_config = "${path.module}/flake.nix#nix"
+}
+```
+
+The configuration must import `/etc/nixos/orbstack-defaults.nix`.
+
 ## Argument Reference
 
 | Name | Type | Default | Description |
@@ -79,11 +105,17 @@ resource "orbstack_machine" "sandbox" {
 | `cpus` | number | unlimited | CPU core limit. Changed in place. |
 | `memory_mib` | number | unlimited | Memory limit in MiB, at least `1024` (OrbStack's minimum). Changed in place. |
 | `disk_gib` | number | unlimited | Disk usage limit in GiB. Changed in place. |
-| `isolated` | bool | `false` | Isolated machine: no file sharing or macOS integration. **Replaces** the machine. |
-| `isolate_network` | bool | `false` | Block an isolated machine from other machines and host IPs. Requires `isolated`. **Replaces** the machine. |
-| `forward_ssh_agent` | bool | - | Forward the SSH agent into an isolated machine. Requires `isolated` (other machines always forward it). **Replaces** the machine. |
-| `mounts` | list(string) | - | `SOURCE[:DEST]` host directories for an isolated machine. Requires `isolated`. **Replaces** the machine. |
-| `power_state` | string | `running` | `running` or `stopped`. |
+| `isolated` | bool | `false` | Isolated machine: no file sharing or macOS integration. Changed in place; restarts the machine. |
+| `isolate_network` | bool | `false` | Block an isolated machine from other machines and host IPs. Requires `isolated`. Changed in place; restarts the machine. |
+| `forward_ssh_agent` | bool | - | Forward the SSH agent into an isolated machine. Requires `isolated` (other machines always forward it). Changed in place; restarts the machine. |
+| `mounts` | list(string) | - | `SOURCE[:DEST]` host directories for an isolated machine. Requires `isolated`. Changed in place; restarts the machine. |
+| `static_ip` | string | assigned | Static IPv4 address in the machine subnet. Changed in place; restarts the machine. |
+| `http_port` | number | automatic | Port behind `http://<name>.orb.local`. Changed in place. |
+| `https_port` | number | automatic | Port behind `https://<name>.orb.local`. Changed in place. |
+| `https_redirect` | bool | global setting | Redirect HTTP to HTTPS. Changed in place. OrbStack 2.3.2 forgets `false` when it restarts; the next apply sets it again. |
+| `touch_id_sudo` | bool | `false` | Confirm sudo with Touch ID. Needs sudo with PAM support (not Alpine). Changed in place. |
+| `nixos_config` | string | - | NixOS only: `PATH[#ATTR]` of a configuration or flake. Only the path is tracked. **Replaces** the machine. |
+| `power_state` | string | `running` | `running`, `paused` (frozen in memory) or `stopped`. |
 | `default_machine` | bool | - | `true` makes this OrbStack's default machine (and keeps it so). `false` or unset leaves the default alone: OrbStack cannot unset it and makes the first machine the default itself. |
 | `timeouts` | object | create `20m`, update `10m`, delete `5m` | Operation timeouts. The provider settings `create_timeout`/`delete_timeout` change the defaults. |
 | `validate_image` | bool | - | **Deprecated**, ignored. |
@@ -94,7 +126,7 @@ resource "orbstack_machine" "sandbox" {
 |------|-------------|
 | `id` | OrbStack machine ID (stable across renames). |
 | `distro`, `version` | Distribution and version as reported by OrbStack. |
-| `status` | `running`, `stopped` or `provisioning`. |
+| `status` | `running`, `paused`, `stopped` or `provisioning`. |
 | `ip_address`, `ipv6_address` | Addresses on OrbStack's bridge network; empty while stopped. |
 | `dns_name` | `<name>.orb.local`. |
 | `ssh_host` | `orb` (host alias defined in `ssh_config_file`). |

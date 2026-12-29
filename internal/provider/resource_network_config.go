@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"regexp"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
@@ -15,6 +18,45 @@ import (
 
 var _ resource.Resource = &NetworkConfigResource{}
 var _ resource.ResourceWithConfigure = &NetworkConfigResource{}
+var _ resource.ResourceWithModifyPlan = &NetworkConfigResource{}
+var _ resource.ResourceWithValidateConfig = &NetworkConfigResource{}
+
+var proxyRegexp = regexp.MustCompile(`^(auto|none|(http|https|socks5|socks5h)://.+)$`)
+
+// ValidateConfig: a PAC file implies proxy = "auto".
+func (r *NetworkConfigResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var cfg NetworkConfigModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if knownString(cfg.ProxyPacURL) != "" {
+		if proxy := knownString(cfg.Proxy); proxy != "" && proxy != "auto" {
+			resp.Diagnostics.AddAttributeError(path.Root("proxy_pac_url"), "proxy_pac_url conflicts with proxy",
+				`A PAC file only works with proxy = "auto" (or proxy unset).`)
+		}
+	}
+}
+
+// ModifyPlan: changing one proxy setting can change the other one.
+func (r *NetworkConfigResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	var config, plan, state NetworkConfigModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if config.Proxy.IsNull() && !plan.ProxyPacURL.Equal(state.ProxyPacURL) {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("proxy"), types.StringUnknown())...)
+	}
+	if config.ProxyPacURL.IsNull() && !plan.Proxy.Equal(state.Proxy) {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("proxy_pac_url"), types.StringUnknown())...)
+	}
+}
 
 func NewNetworkConfigResource() resource.Resource { return &NetworkConfigResource{} }
 
@@ -28,6 +70,12 @@ type NetworkConfigModel struct {
 	IPv4Subnet    types.String `tfsdk:"ipv4_subnet"`
 	BridgeEnabled types.Bool   `tfsdk:"bridge_enabled"`
 	ExposeSSHPort types.Bool   `tfsdk:"expose_ssh_port"`
+	ExposeDomains types.Bool   `tfsdk:"expose_domains_to_lan"`
+	HTTPS         types.Bool   `tfsdk:"https"`
+	HTTPSRedirect types.Bool   `tfsdk:"https_redirect"`
+	Proxy         types.String `tfsdk:"proxy"`
+	ProxyExclude  types.String `tfsdk:"proxy_exclude"`
+	ProxyPacURL   types.String `tfsdk:"proxy_pac_url"`
 	Restart       types.Bool   `tfsdk:"restart"`
 	Status        types.String `tfsdk:"status"`
 }
@@ -54,9 +102,21 @@ func (r *NetworkConfigResource) Schema(_ context.Context, _ resource.SchemaReque
 				Validators:    []validator.String{cidrValidator{}},
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
-			"bridge_enabled":  optionalComputedBool("Route the machines' and containers' IPs from macOS (`network_bridge`). Applies without a restart."),
-			"expose_ssh_port": optionalComputedBool("Expose OrbStack's SSH server (port 32222) to the LAN (`ssh.expose_port`). Needs a restart."),
-			"restart":         restartAttribute(),
+			"bridge_enabled":        optionalComputedBool("Route the machines' and containers' IPs from macOS (`network_bridge`). Applies without a restart."),
+			"expose_ssh_port":       optionalComputedBool("Expose OrbStack's SSH server (port 32222) to the LAN (`ssh.expose_port`). Needs a restart."),
+			"expose_domains_to_lan": optionalComputedBool("Expose `.orb.local` domains to the LAN (`network.expose_domains_to_lan`)."),
+			"https":                 optionalComputedBool("Serve `.orb.local` domains over HTTPS (`network.https`)."),
+			"https_redirect":        optionalComputedBool("Redirect HTTP to HTTPS on `.orb.local` domains (`network.https_redirect`)."),
+			"proxy": schema.StringAttribute{
+				Optional: true, Computed: true, Sensitive: true,
+				Description: "Proxy (`network_proxy`): `auto` (follow macOS), `none`, or an `http`, `https`, `socks5` or `socks5h` URL. For a PAC file use `proxy_pac_url`.",
+				Validators: []validator.String{stringvalidator.RegexMatches(proxyRegexp,
+					"must be auto, none, or an http, https, socks5 or socks5h URL (use proxy_pac_url for a PAC file)")},
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"proxy_exclude": optionalComputedString("Hosts that bypass the proxy, comma-separated in `NO_PROXY` format (`network.proxy.exclude`)."),
+			"proxy_pac_url": optionalComputedString("PAC file URL (`network.proxy.pac_url`); setting it also sets `proxy` to `auto`. `\"\"` goes back to the macOS settings."),
+			"restart":       restartAttribute(),
 			"status": schema.StringAttribute{
 				Computed:    true,
 				Description: "OrbStack status (`running` or `stopped`).",
@@ -126,6 +186,12 @@ func (r *NetworkConfigResource) apply(ctx context.Context, data *NetworkConfigMo
 	wantString(want, k.subnet, data.IPv4Subnet)
 	wantBool(want, k.bridge, data.BridgeEnabled)
 	wantBool(want, k.ssh, data.ExposeSSHPort)
+	wantBool(want, "network.expose_domains_to_lan", data.ExposeDomains)
+	wantBool(want, "network.https", data.HTTPS)
+	wantBool(want, "network.https_redirect", data.HTTPSRedirect)
+	wantString(want, "network_proxy", data.Proxy)
+	wantString(want, "network.proxy.exclude", data.ProxyExclude)
+	wantString(want, "network.proxy.pac_url", data.ProxyPacURL)
 	_, needsRestart, err := applyOrbConfig(ctx, r.client, want)
 	if err != nil {
 		addError("Failed to apply network configuration", err.Error())
@@ -149,6 +215,12 @@ func (r *NetworkConfigResource) read(ctx context.Context, data *NetworkConfigMod
 	data.IPv4Subnet = readString(m, k.subnet)
 	data.BridgeEnabled = readBool(m, k.bridge)
 	data.ExposeSSHPort = readBool(m, k.ssh)
+	data.ExposeDomains = readBool(m, "network.expose_domains_to_lan")
+	data.HTTPS = readBool(m, "network.https")
+	data.HTTPSRedirect = readBool(m, "network.https_redirect")
+	data.Proxy = readString(m, "network_proxy")
+	data.ProxyExclude = readString(m, "network.proxy.exclude")
+	data.ProxyPacURL = readString(m, "network.proxy.pac_url")
 	data.Status = types.StringValue(orbStatus(ctx, r.client))
 	return nil
 }

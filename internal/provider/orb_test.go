@@ -3,7 +3,9 @@ package provider
 import (
 	"context"
 	"errors"
+	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -90,6 +92,56 @@ func TestParseInfoIsolated(t *testing.T) {
 	c := info.Record.Config
 	if !c.Isolated || !c.IsolateNetwork || len(c.Mounts) != 1 || c.Mounts[0] != (orbMount{Source: "/tmp/src", Destination: "/mnt/tfacc"}) {
 		t.Errorf("unexpected isolated config: %+v", c)
+	}
+}
+
+func TestParseInfoNetworking(t *testing.T) {
+	info, err := parseInfo(`{"record": {"id": "x", "name": "y", "state": "paused", "config": {
+		"static_ip4": "192.168.139.200", "http_port": 8080, "https_port": 0,
+		"https_redirect": false, "touch_id_sudo": true}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := info.Record.Config
+	if c.StaticIP4 != "192.168.139.200" || *c.HTTPPort != 8080 || c.HTTPSRedirect == nil || *c.HTTPSRedirect || !c.TouchIDSudo {
+		t.Errorf("unexpected config: %+v", c)
+	}
+}
+
+func TestChangedSettings(t *testing.T) {
+	state := MachineModel{
+		Isolated: types.BoolValue(false), IsolateNetwork: types.BoolValue(false), ForwardSSHAgent: types.BoolValue(true),
+		Mounts: types.ListNull(types.StringType), TouchIDSudo: types.BoolValue(false),
+		StaticIP: types.StringValue("192.168.139.200"), HTTPSRedirect: types.BoolValue(true), HTTPPort: types.Int64Value(80),
+	}
+	plan := state
+	plan.StaticIP, plan.HTTPSRedirect, plan.HTTPPort = types.StringNull(), types.BoolNull(), types.Int64Null()
+	plan.Isolated, plan.ForwardSSHAgent = types.BoolValue(true), types.BoolUnknown()
+	got, diags := changedSettings(context.Background(), plan, state)
+	want := []machineSetting{
+		{"http_port", "0"}, {"https_redirect", "default"}, {"ip4", ""},
+		{"isolated", "true"}, {"isolate_network", "false"}, {"forward_ssh_agent", "false"},
+	}
+	if diags.HasError() || !reflect.DeepEqual(got, want) {
+		t.Errorf("changedSettings = %v (%v), want %v", got, diags, want)
+	}
+}
+
+func TestMountAndNixOSPaths(t *testing.T) {
+	home, _ := os.UserHomeDir()
+	if got, err := absMount("~/x:/work"); err != nil || got != home+"/x:/work" {
+		t.Errorf("absMount = %q, %v", got, err)
+	}
+	if got := nixosConfigArg("/a/flake.nix#host"); got != "/a/flake.nix#host" {
+		t.Errorf("nixosConfigArg = %q", got)
+	}
+}
+
+func TestProxyRedacted(t *testing.T) {
+	secret := "http://u:pw@proxy:3128"
+	err := &orbError{Args: []string{"config", "set", "network_proxy", secret}, Stderr: "bad " + secret, Err: errors.New("x")}
+	if strings.Contains(err.Error(), "pw") {
+		t.Errorf("credentials in %q", err)
 	}
 }
 
@@ -184,7 +236,7 @@ func TestDurationOr(t *testing.T) {
 }
 
 func TestPowerState(t *testing.T) {
-	for in, want := range map[string]string{"running": "running", "provisioning": "running", "stopped": "stopped"} {
+	for in, want := range map[string]string{"running": "running", "provisioning": "running", "stopped": "stopped", "paused": "paused"} {
 		if got := powerState(in); got != want {
 			t.Errorf("powerState(%q) = %q, want %q", in, got, want)
 		}

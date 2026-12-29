@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,7 +22,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -46,6 +46,7 @@ var (
 	_ resource.ResourceWithImportState    = &MachineResource{}
 	_ resource.ResourceWithConfigure      = &MachineResource{}
 	_ resource.ResourceWithValidateConfig = &MachineResource{}
+	_ resource.ResourceWithModifyPlan     = &MachineResource{}
 )
 
 func NewMachineResource() resource.Resource { return &MachineResource{} }
@@ -74,6 +75,13 @@ type MachineModel struct {
 	IsolateNetwork  types.Bool `tfsdk:"isolate_network"`
 	ForwardSSHAgent types.Bool `tfsdk:"forward_ssh_agent"`
 	Mounts          types.List `tfsdk:"mounts"`
+
+	StaticIP      types.String `tfsdk:"static_ip"`
+	HTTPPort      types.Int64  `tfsdk:"http_port"`
+	HTTPSPort     types.Int64  `tfsdk:"https_port"`
+	HTTPSRedirect types.Bool   `tfsdk:"https_redirect"`
+	TouchIDSudo   types.Bool   `tfsdk:"touch_id_sudo"`
+	NixOSConfig   types.String `tfsdk:"nixos_config"`
 
 	PowerState     types.String `tfsdk:"power_state"`
 	DefaultMachine types.Bool   `tfsdk:"default_machine"`
@@ -174,40 +182,68 @@ func (r *MachineResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				Validators:  []validator.Int64{int64validator.AtLeast(1)},
 			},
 			"isolated": schema.BoolAttribute{
-				Optional:      true,
-				Computed:      true,
-				Default:       booldefault.StaticBool(false),
-				Description:   "Create an isolated machine (no file sharing or macOS integration). Changing it replaces the machine.",
-				PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplace()},
-			},
-			"isolate_network": schema.BoolAttribute{
-				Optional:      true,
-				Computed:      true,
-				Default:       booldefault.StaticBool(false),
-				Description:   "Block an isolated machine from other machines and host IPs. Requires `isolated = true`. Changing it replaces the machine.",
-				PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplace()},
-			},
-			"forward_ssh_agent": schema.BoolAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "Forward the SSH agent into an isolated machine. Can only be set with `isolated = true`; non-isolated machines always forward it. Changing it replaces the machine.",
-				PlanModifiers: []planmodifier.Bool{
-					boolplanmodifier.RequiresReplaceIfConfigured(),
-					boolplanmodifier.UseStateForUnknown(),
-				},
+				Default:     booldefault.StaticBool(false),
+				Description: "Isolate the machine (no file sharing or macOS integration). Changed in place; restarts the machine.",
+			},
+			"isolate_network": schema.BoolAttribute{
+				Optional:    true,
+				Computed:    true,
+				Default:     booldefault.StaticBool(false),
+				Description: "Block an isolated machine from other machines and host IPs. Requires `isolated = true`. Changed in place; restarts the machine.",
+			},
+			"forward_ssh_agent": schema.BoolAttribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "Forward the SSH agent into an isolated machine. Can only be set with `isolated = true`; non-isolated machines always forward it. Changed in place; restarts the machine.",
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"mounts": schema.ListAttribute{
-				ElementType:   types.StringType,
+				ElementType: types.StringType,
+				Optional:    true,
+				Description: "Host directories to mount into an isolated machine, as `SOURCE[:DEST]`. Requires `isolated = true`. Changed in place; restarts the machine.",
+				Validators: []validator.List{
+					listvalidator.SizeAtLeast(1),
+					listvalidator.ValueStringsAre(stringvalidator.RegexMatches(mountRegexp, "must be SOURCE[:DEST] without commas")),
+				},
+			},
+			"static_ip": schema.StringAttribute{
+				Optional:    true,
+				Description: "Static IPv4 address in the machine subnet (the second half of `network.subnet4`). Unset means assigned by OrbStack. Changed in place; restarts the machine. Requires OrbStack 2.3.0 or later.",
+				Validators:  []validator.String{ipv4Validator{}},
+			},
+			"http_port": schema.Int64Attribute{
+				Optional:    true,
+				Description: "Port that `http://<name>.orb.local` connects to. Unset means OrbStack detects it. Changed in place.",
+				Validators:  []validator.Int64{int64validator.Between(1, 65535)},
+			},
+			"https_port": schema.Int64Attribute{
+				Optional:    true,
+				Description: "Port that `https://<name>.orb.local` connects to. Unset means OrbStack detects it. Changed in place.",
+				Validators:  []validator.Int64{int64validator.Between(1, 65535)},
+			},
+			"https_redirect": schema.BoolAttribute{
+				Optional:    true,
+				Description: "Redirect HTTP to HTTPS on the machine's `.orb.local` domain. Unset follows the global `network.https_redirect` setting. Changed in place.",
+			},
+			"touch_id_sudo": schema.BoolAttribute{
+				Optional:    true,
+				Computed:    true,
+				Default:     booldefault.StaticBool(false),
+				Description: "Confirm sudo with Touch ID (or the Mac password) instead of passwordless sudo. Needs a distribution whose sudo supports PAM (not Alpine). Changed in place. Requires OrbStack 2.3.0 or later.",
+			},
+			"nixos_config": schema.StringAttribute{
 				Optional:      true,
-				Description:   "Host directories to mount into an isolated machine, as `SOURCE[:DEST]`. Requires `isolated = true`. Changing it replaces the machine.",
-				Validators:    []validator.List{listvalidator.SizeAtLeast(1)},
-				PlanModifiers: []planmodifier.List{listplanmodifier.RequiresReplace()},
+				Description:   "NixOS only: `PATH[#ATTR]` of a `configuration.nix`, `flake.nix` or flake directory to provision the machine from. Only the path is tracked. Changing it replaces the machine. Requires OrbStack 2.3.0 or later.",
+				Validators:    []validator.String{stringvalidator.LengthAtLeast(1)},
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"power_state": schema.StringAttribute{
 				Optional:      true,
 				Computed:      true,
-				Description:   "Desired power state: `running` or `stopped`. Defaults to `running` at creation; when unset, later changes made outside Terraform are only reported.",
-				Validators:    []validator.String{stringvalidator.OneOf("running", "stopped")},
+				Description:   "Desired power state: `running`, `paused` (frozen in memory, OrbStack 2.3.0 or later) or `stopped`. Defaults to `running` at creation; when unset, later changes made outside Terraform are only reported.",
+				Validators:    []validator.String{stringvalidator.OneOf("running", "paused", "stopped")},
 				PlanModifiers: useState,
 			},
 			"default_machine": schema.BoolAttribute{
@@ -217,7 +253,7 @@ func (r *MachineResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				Description:   "Make this OrbStack's default machine. `false` or unset leaves the default alone: OrbStack cannot unset it, and makes the first machine the default by itself.",
 			},
 			"status": schema.StringAttribute{
-				Computed: true, Description: "Current state reported by OrbStack (`running`, `stopped`, `provisioning`).",
+				Computed: true, Description: "Current state reported by OrbStack (`running`, `paused`, `stopped`, `provisioning`).",
 			},
 			"ip_address": schema.StringAttribute{
 				Computed: true, Description: "IPv4 address. Empty while the machine is stopped.",
@@ -277,7 +313,14 @@ func (r *MachineResource) Configure(_ context.Context, req resource.ConfigureReq
 func (r *MachineResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var cfg MachineModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
-	if resp.Diagnostics.HasError() || cfg.Isolated.IsUnknown() {
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if image := knownString(cfg.Image); !cfg.NixOSConfig.IsNull() && !cfg.Image.IsUnknown() &&
+		image != "nixos" && !strings.HasPrefix(image, "nixos:") {
+		resp.Diagnostics.AddAttributeError(path.Root("nixos_config"), "nixos_config requires a NixOS image", `Set image = "nixos" or "nixos:VERSION".`)
+	}
+	if cfg.Isolated.IsUnknown() {
 		return
 	}
 	isolated := cfg.Isolated.ValueBool()
@@ -323,11 +366,22 @@ func (r *MachineResource) Create(ctx context.Context, req resource.CreateRequest
 		Isolated:        plan.Isolated.ValueBool(),
 		IsolateNetwork:  plan.IsolateNetwork.ValueBool(),
 		ForwardSSHAgent: plan.Isolated.ValueBool() && plan.ForwardSSHAgent.ValueBool(),
+		StaticIP:        knownString(plan.StaticIP),
+		TouchIDSudo:     plan.TouchIDSudo.ValueBool(),
+		NixOSConfig:     nixosConfigArg(knownString(plan.NixOSConfig)),
 	}
 	if !plan.Mounts.IsNull() && !plan.Mounts.IsUnknown() {
 		resp.Diagnostics.Append(plan.Mounts.ElementsAs(ctx, &ca.Mounts, false)...)
 		if resp.Diagnostics.HasError() {
 			return
+		}
+		for i, m := range ca.Mounts {
+			abs, err := absMount(m)
+			if err != nil {
+				resp.Diagnostics.AddAttributeError(path.Root("mounts"), "Invalid mount", err.Error())
+				return
+			}
+			ca.Mounts[i] = abs
 		}
 	}
 
@@ -374,11 +428,42 @@ func (r *MachineResource) Create(ctx context.Context, req resource.CreateRequest
 		return
 	}
 
-	if plan.PowerState.ValueString() == "stopped" {
-		if info, err = r.setPower(ctx, name, "stopped"); err != nil {
-			r.saveAndFail(ctx, resp, &plan, info, "Failed to stop machine after creation", err)
+	// `orb create` has no flags for these.
+	var after []machineSetting
+	if !plan.HTTPPort.IsNull() {
+		after = append(after, machineSetting{"http_port", strconv.FormatInt(plan.HTTPPort.ValueInt64(), 10)})
+	}
+	if !plan.HTTPSPort.IsNull() {
+		after = append(after, machineSetting{"https_port", strconv.FormatInt(plan.HTTPSPort.ValueInt64(), 10)})
+	}
+	if !plan.HTTPSRedirect.IsNull() {
+		after = append(after, machineSetting{"https_redirect", strconv.FormatBool(plan.HTTPSRedirect.ValueBool())})
+	}
+	if len(after) > 0 {
+		for _, s := range after {
+			if _, err := setMachineConfig(ctx, r.client, name, s.key, s.value); err != nil {
+				r.saveAndFail(ctx, resp, &plan, info, "Failed to configure machine after creation", err)
+				return
+			}
+		}
+		updated, err := machineInfo(ctx, r.client, name)
+		if err != nil {
+			r.saveAndFail(ctx, resp, &plan, info, "Failed to read machine", err)
 			return
 		}
+		info = updated
+	}
+
+	if want := knownString(plan.PowerState); want == "stopped" || want == "paused" {
+		updated, err := r.setPower(ctx, name, want)
+		if err != nil {
+			if updated == nil {
+				updated = info // keep the machine in state
+			}
+			r.saveAndFail(ctx, resp, &plan, updated, "Failed to change power state after creation", err)
+			return
+		}
+		info = updated
 	}
 
 	if plan.DefaultMachine.ValueBool() {
@@ -447,25 +532,19 @@ func (r *MachineResource) Update(ctx context.Context, req resource.UpdateRequest
 		}
 	}
 
-	limits := []struct {
-		key        string
-		plan, prev types.Int64
-		scale      int64
-	}{
-		{"cpu", plan.CPUs, state.CPUs, 1},
-		{"memory_mib", plan.MemoryMiB, state.MemoryMiB, 1},
-		{"disk_bytes", plan.DiskGiB, state.DiskGiB, 1 << 30},
+	settings, diags := changedSettings(ctx, plan, state)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
 	}
-	for _, l := range limits {
-		if l.plan.Equal(l.prev) {
-			continue
-		}
-		// 0 removes the limit.
-		v := l.plan.ValueInt64() * l.scale
-		if err := setMachineConfig(ctx, r.client, name, l.key, fmt.Sprintf("%d", v)); err != nil {
-			resp.Diagnostics.AddError("Failed to change resource limit", err.Error())
+	needsRestart := false
+	for _, st := range settings {
+		restart, err := setMachineConfig(ctx, r.client, name, st.key, st.value)
+		if err != nil {
+			resp.Diagnostics.AddError("Failed to change machine setting", err.Error())
 			return
 		}
+		needsRestart = needsRestart || restart
 	}
 
 	info, err := machineInfo(ctx, r.client, name)
@@ -473,7 +552,22 @@ func (r *MachineResource) Update(ctx context.Context, req resource.UpdateRequest
 		resp.Diagnostics.AddError("Failed to read machine", err.Error())
 		return
 	}
-	if want := knownString(plan.PowerState); want != "" && powerState(info.Record.State) != want {
+	want := knownString(plan.PowerState)
+	if want == "" {
+		want = powerState(info.Record.State)
+	}
+	if needsRestart && powerState(info.Record.State) != "stopped" {
+		// Settings such as isolation only apply when the machine starts.
+		if _, err := runOrbRetry(ctx, r.client.OrbPath, "restart", name); err != nil {
+			resp.Diagnostics.AddError("Failed to restart machine", err.Error())
+			return
+		}
+		if info, err = r.waitFor(ctx, name, "running"); err != nil {
+			resp.Diagnostics.AddError("Machine did not become ready", err.Error())
+			return
+		}
+	}
+	if powerState(info.Record.State) != want {
 		if info, err = r.setPower(ctx, name, want); err != nil {
 			resp.Diagnostics.AddError("Failed to change power state", err.Error())
 			return
@@ -560,13 +654,29 @@ func (r *MachineResource) saveAndFail(ctx context.Context, resp *resource.Create
 
 // setPower starts or stops a machine and waits for the new state.
 func (r *MachineResource) setPower(ctx context.Context, name, want string) (*orbInfo, error) {
-	cmd := "start"
-	if want == "stopped" {
-		cmd = "stop"
-	}
-	if _, err := runOrbRetry(ctx, r.client.OrbPath, cmd, name); err != nil {
+	fail := func(err error) (*orbInfo, error) {
 		info, _ := machineInfo(context.WithoutCancel(ctx), r.client, name)
 		return info, err
+	}
+	cmd := "start"
+	switch want {
+	case "stopped":
+		cmd = "stop"
+	case "paused":
+		// Only a running machine can be paused.
+		info, err := machineInfo(ctx, r.client, name)
+		if err != nil {
+			return nil, err
+		}
+		if info.Record.State == "stopped" {
+			if info, err = r.setPower(ctx, name, "running"); err != nil {
+				return info, err
+			}
+		}
+		cmd = "pause"
+	}
+	if _, err := runOrbRetry(ctx, r.client.OrbPath, cmd, name); err != nil {
+		return fail(err)
 	}
 	return r.waitFor(ctx, name, want)
 }
@@ -583,7 +693,9 @@ func (r *MachineResource) waitFor(ctx context.Context, name, want string) (*orbI
 		switch {
 		case err == nil:
 			last, lastErr = info, nil
-			if info.Record.State == want && (want != "running" || info.IP4 != "") {
+			// A static address may take a moment to replace the old one.
+			static := info.Record.Config.StaticIP4
+			if info.Record.State == want && (want != "running" || info.IP4 != "" && (static == "" || info.IP4 == static)) {
 				return info, nil
 			}
 		case isTransient(err) || isNotFound(err) || ctx.Err() != nil:
@@ -643,6 +755,15 @@ func (r *MachineResource) applyInfo(_ context.Context, m *MachineModel, info *or
 		m.Mounts = types.ListNull(types.StringType)
 	}
 
+	m.StaticIP = types.StringNull()
+	if rec.Config.StaticIP4 != "" {
+		m.StaticIP = types.StringValue(rec.Config.StaticIP4)
+	}
+	m.HTTPPort = optionalInt(rec.Config.HTTPPort, 1)
+	m.HTTPSPort = optionalInt(rec.Config.HTTPSPort, 1)
+	m.HTTPSRedirect = types.BoolPointerValue(rec.Config.HTTPSRedirect)
+	m.TouchIDSudo = types.BoolValue(rec.Config.TouchIDSudo)
+
 	m.Status = types.StringValue(rec.State)
 	m.PowerState = types.StringValue(powerState(rec.State))
 	m.IPAddress = types.StringValue(info.IP4)
@@ -670,8 +791,9 @@ func machineRef(m MachineModel) string {
 }
 
 func powerState(orbState string) string {
-	if orbState == "stopped" {
-		return "stopped"
+	switch orbState {
+	case "stopped", "paused":
+		return orbState
 	}
 	return "running"
 }

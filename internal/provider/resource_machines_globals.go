@@ -4,10 +4,14 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
@@ -22,11 +26,14 @@ type MachinesGlobalsResource struct {
 }
 
 type MachinesGlobalsModel struct {
-	ID               types.String `tfsdk:"id"`
-	ExposePortsToLan types.Bool   `tfsdk:"expose_ports_to_lan"`
-	ForwardPorts     types.Bool   `tfsdk:"forward_ports"`
-	Restart          types.Bool   `tfsdk:"restart"`
-	Status           types.String `tfsdk:"status"`
+	ID                types.String `tfsdk:"id"`
+	ExposePortsToLan  types.Bool   `tfsdk:"expose_ports_to_lan"`
+	ForwardPorts      types.Bool   `tfsdk:"forward_ports"`
+	ImageCacheSizeMib types.Int64  `tfsdk:"image_cache_size_mib"`
+	SeparateDockIcons types.Bool   `tfsdk:"separate_dock_icons"`
+	X11               types.String `tfsdk:"x11"`
+	Restart           types.Bool   `tfsdk:"restart"`
+	Status            types.String `tfsdk:"status"`
 }
 
 var machinesGlobalsKeys = struct{ lan, forward string }{
@@ -47,7 +54,20 @@ func (r *MachinesGlobalsResource) Schema(_ context.Context, _ resource.SchemaReq
 			},
 			"expose_ports_to_lan": optionalComputedBool("Expose ports that machines listen on to the LAN instead of localhost only (`machines.expose_ports_to_lan`). Needs a restart."),
 			"forward_ports":       optionalComputedBool("Forward ports that machines listen on to localhost on the Mac (`machines.forward_ports`). Needs a restart."),
-			"restart":             restartAttribute(),
+			"image_cache_size_mib": schema.Int64Attribute{
+				Optional: true, Computed: true,
+				Description:   "Size limit of the machine image cache in MiB (`machines.image_cache_size_mib`); `0` is OrbStack's default.",
+				Validators:    []validator.Int64{int64validator.AtLeast(0)},
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
+			},
+			"separate_dock_icons": optionalComputedBool("Group windows by Linux app in the Dock (`machines.separate_dock_icons`). Needs a restart."),
+			"x11": schema.StringAttribute{
+				Optional: true, Computed: true,
+				Description:   "X11 implementation (`machines.x11`): `native` or `satellite` (xwayland-satellite). Needs a restart.",
+				Validators:    []validator.String{stringvalidator.OneOf("native", "satellite")},
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"restart": restartAttribute(),
 			"status": schema.StringAttribute{
 				Computed:    true,
 				Description: "OrbStack status (`running` or `stopped`).",
@@ -116,6 +136,9 @@ func (r *MachinesGlobalsResource) apply(ctx context.Context, data *MachinesGloba
 	want := map[string]string{}
 	wantBool(want, k.lan, data.ExposePortsToLan)
 	wantBool(want, k.forward, data.ForwardPorts)
+	wantInt(want, "machines.image_cache_size_mib", data.ImageCacheSizeMib)
+	wantBool(want, "machines.separate_dock_icons", data.SeparateDockIcons)
+	wantString(want, "machines.x11", data.X11)
 	_, needsRestart, err := applyOrbConfig(ctx, r.client, want)
 	if err != nil {
 		addError("Failed to apply machine settings", err.Error())
@@ -138,6 +161,9 @@ func (r *MachinesGlobalsResource) read(ctx context.Context, data *MachinesGlobal
 	k := machinesGlobalsKeys
 	data.ExposePortsToLan = readBool(m, k.lan)
 	data.ForwardPorts = readBool(m, k.forward)
+	data.ImageCacheSizeMib = readInt(m, "machines.image_cache_size_mib")
+	data.SeparateDockIcons = readBool(m, "machines.separate_dock_icons")
+	data.X11 = readString(m, "machines.x11")
 	data.Status = types.StringValue(orbStatus(ctx, r.client))
 	return nil
 }

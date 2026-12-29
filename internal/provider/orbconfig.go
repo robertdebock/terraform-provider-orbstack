@@ -63,6 +63,9 @@ func applyOrbConfig(ctx context.Context, cfg *ClientConfig, want map[string]stri
 		if restartRequested(stderr) {
 			needsRestart = true
 		}
+		if current, err = readOrbConfig(ctx, cfg); err != nil {
+			return changed, needsRestart, err
+		}
 	}
 	return changed, needsRestart, nil
 }
